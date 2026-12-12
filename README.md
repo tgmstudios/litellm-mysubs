@@ -340,6 +340,37 @@ nothing is migrated or rewritten.
 Upgrade: install over the old version; existing single accounts keep working as is.
 Design notes: `docs/plans/multiple-provider-accounts.md`.
 
+## Usage API (read-only)
+
+`GET /mysubs/api/usage` returns per-account quota windows from the existing quota probes
+(cached 60 s, concurrent reads coalesced; one provider failing does not affect others).
+Unknown usage is `null`, never zero. No tokens, emails or raw provider errors are returned.
+
+Auth: the normal admin session/key, or an optional dedicated read-only key set on the proxy
+as `MYSUBS_USAGE_API_KEY`, sent as `Authorization: Bearer ...`. That key opens this one route
+only (not `/api/state`, the page, or any action) and is never read from the query string.
+Without the variable only admins can read it.
+
+```bash
+curl -H "Authorization: Bearer $MYSUBS_USAGE_API_KEY" https://proxy.example/mysubs/api/usage
+```
+```powershell
+Invoke-RestMethod -Uri https://proxy.example/mysubs/api/usage `
+  -Headers @{ Authorization = "Bearer $env:MYSUBS_USAGE_API_KEY" }
+```
+
+Illustrative, fictional response:
+
+```json
+{"schema_version": 1, "generated_at": "2026-01-01T12:00:00Z", "cache_ttl_s": 60.0,
+ "accounts": [{"slot": "openai-codex@work", "account_id": "work", "provider": "openai-codex",
+   "provider_label": "ChatGPT Plus (Codex)", "label": "Work", "connection": "connected",
+   "plan": "plus", "credits_balance": null, "observed_at": "2026-01-01T11:59:40Z",
+   "stale": false, "usage_status": "ok",
+   "windows": [{"label": "5h", "used_percent": 12.0, "resets_at": "2026-01-01T15:00:00Z"}]}]}
+```
+`usage_status` is `ok`, `unknown`, `error` or `not_connected`.
+
 ## Development
 
 ```bash

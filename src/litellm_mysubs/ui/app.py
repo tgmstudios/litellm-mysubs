@@ -14,11 +14,12 @@ import os
 import urllib.parse
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from ..credentials.store import PROVIDER_IDS, ProviderId
 from .auth import admin_dependency
+from .usage_api import UsageApi, authorize
 from .service import PROVIDER_LABELS, MySubsService, ProviderCard
 from .throttle import Throttle, client_origin, retry_after
 
@@ -312,6 +313,21 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
                 },
             }
         )
+
+    # The usage route sits on its own router: only it may accept the read-only key, and it
+    # runs the admin guard itself otherwise. The admin router above is untouched.
+    usage_api = UsageApi(service)
+    guard_dep = next((d for d in dependencies if d is not None), None)
+
+    async def usage_gate(request: Request) -> None:
+        await authorize(request, guard_dep)
+
+    usage_gate.__annotations__["request"] = Request
+
+    @app.get("/api/usage", dependencies=[Depends(usage_gate)])
+    async def usage() -> JSONResponse:
+        """Per-account quota windows, cached 60 s. Read-only."""
+        return JSONResponse(await usage_api.read(), headers={"Cache-Control": "no-store"})
 
     # One limiter per app: the deposit is the only route outside the guard, and the only
     # one that consults it. It lives in `build_app` so each proxy (and each test) has its
