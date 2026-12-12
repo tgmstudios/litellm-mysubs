@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from .lock import file_lock
 from .store import PROVIDER_IDS, ProviderId
 
 DEFAULT_ACCOUNT: Final = "default"
@@ -119,6 +120,11 @@ DEFAULT_PATH: Final = Path.home() / ".litellm" / "mysubs" / "accounts.json"
 _VERSION: Final = 1
 
 
+class RegistryCorruptError(RuntimeError):
+    """``accounts.json`` exists but cannot be trusted. Mutations refuse instead of treating
+    it as empty (which would overwrite the user's account list)."""
+
+
 class AccountRegistry:
     """The non-secret list of added accounts, in ``accounts.json`` next to the credentials.
 
@@ -131,11 +137,21 @@ class AccountRegistry:
 
     def _load(self) -> dict[str, dict[str, str]]:
         try:
-            raw = json.loads(self.path.read_text("utf-8") or "{}")
-        except (OSError, ValueError):
+            text = self.path.read_text("utf-8")
+        except FileNotFoundError:
             return {}
+        except OSError as error:
+            raise RegistryCorruptError("accounts.json cannot be read; left untouched") from error
+        try:
+            raw = json.loads(text) if text.strip() else {}
+        except ValueError as error:
+            raise RegistryCorruptError(
+                "accounts.json is not valid JSON; left untouched — fix or remove it"
+            ) from error
         accounts = raw.get("accounts") if isinstance(raw, dict) else None
-        if not isinstance(accounts, dict):
+        if not isinstance(raw, dict) or (accounts is not None and not isinstance(accounts, dict)):
+            raise RegistryCorruptError("accounts.json has an unexpected shape; left untouched")
+        if accounts is None:
             return {}
         out: dict[str, dict[str, str]] = {}
         for provider, entries in accounts.items():
@@ -169,7 +185,10 @@ class AccountRegistry:
             raise
 
     def list(self, provider: str) -> list[Account]:
-        entries = self._load().get(provider, {})
+        try:
+            entries = self._load().get(provider, {})
+        except RegistryCorruptError:
+            return []  # reads stay up; only writes refuse (see `add`/`remove`)
         return [
             Account(provider=provider, id=i, label=label or i)  # type: ignore[arg-type]
             for i, label in sorted(entries.items())
@@ -181,16 +200,20 @@ class AccountRegistry:
     def add(self, provider: str, label: str) -> Account:
         if provider not in PROVIDER_IDS:
             raise InvalidAccountError(f"unknown provider: {provider!r}")
-        data = self._load()
-        entries = data.setdefault(provider, {})
-        ident = new_account_id(label, taken=set(entries))
-        entries[ident] = clean_label(label, ident)
-        self._write(data)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with file_lock(self.path, timeout_s=10.0):  # read-modify-write, one writer at a time
+            data = self._load()
+            entries = data.setdefault(provider, {})
+            ident = new_account_id(label, taken=set(entries))
+            entries[ident] = clean_label(label, ident)
+            self._write(data)
         return Account(provider=provider, id=ident, label=entries[ident])  # type: ignore[arg-type]
 
     def remove(self, provider: str, account: str) -> bool:
-        data = self._load()
-        if data.get(provider, {}).pop(account, None) is None:
-            return False
-        self._write(data)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with file_lock(self.path, timeout_s=10.0):
+            data = self._load()
+            if data.get(provider, {}).pop(account, None) is None:
+                return False
+            self._write(data)
         return True

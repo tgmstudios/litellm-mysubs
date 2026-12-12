@@ -461,7 +461,7 @@ def _back(message: str, *, provider: str = "") -> RedirectResponse:
     position zero, and the user who pressed a button on the third card loses sight of both
     the card and the message they just triggered.
     """
-    target = f"{MOUNT_PATH}/?error={html.escape(message)}"
+    target = f"{MOUNT_PATH}/?error={urllib.parse.quote(html.escape(message), safe='')}"
     if not provider:
         return RedirectResponse(target, status_code=303)
     return RedirectResponse(f"{target}&card={provider}#{provider}", status_code=303)

@@ -197,6 +197,11 @@ class MySubsService:
             raise ValueError("the default account cannot be removed")
         self.disconnect(slot)
         self.accounts.remove(provider, account)
+        # A later account re-added under the same id must not inherit this one's catalog.
+        from .. import specs
+
+        if provider == "google-antigravity":
+            specs._state.catalogs.pop(account, None)
 
     def _slots(self) -> list[tuple[ProviderId, str]]:
         """``(provider, account)`` of every card, the default first within each provider."""

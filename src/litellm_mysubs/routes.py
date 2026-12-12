@@ -207,6 +207,7 @@ def _antigravity_reader(
         wire_model=str(spec.body.get("model") or model),
         tool_names=_antigravity_tool_names(spec),
         session=session,
+        account=spec.account,
     )
 
 

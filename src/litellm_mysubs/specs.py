@@ -190,6 +190,20 @@ def _remember_signature(call_id: str, signature: str) -> None:
         signatures.popitem(last=False)
 
 
+class _ScopedSignatures:
+    """Read view of the signature cache for one added account (`get` only is needed)."""
+
+    def __init__(self, account: str) -> None:
+        self._account = account
+
+    def get(self, call_id: str, default: str | None = None) -> str | None:
+        return _state.signatures.get(f"{self._account}\x1f{call_id}", default)
+
+
+def _scoped_signatures(account: str) -> Any:
+    return _state.signatures if account == DEFAULT_ACCOUNT else _ScopedSignatures(account)
+
+
 def _remember_native_turn(key: str, turn: codex.NativeTurn) -> None:
     native_turns = _state.native_turns
     native_turns[key] = turn
@@ -350,7 +364,7 @@ async def _antigravity_spec(
         project_id=project_id,
         tools=extra.get("tools"),
         extra=extra,
-        thought_signatures=_state.signatures,
+        thought_signatures=_scoped_signatures(account),
         catalog=await _refresh_catalog(token, project_id, *(() if account == DEFAULT_ACCOUNT else (account,))),
         session=(session := _antigravity_session(model, messages, extra, account)),
     )
