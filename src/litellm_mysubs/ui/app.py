@@ -61,6 +61,7 @@ MOUNT_PATH = mount_path()
 _PASTED: Any = Form(...)
 _CHOSEN: Any = Form(default=[])
 _CONFIRM: Any = Form(default="")
+_LABEL: Any = Form(default="")
 
 
 def _provider_or_404(raw: str) -> ProviderId:
@@ -118,14 +119,49 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     # can never hand over what it went to fetch.
     guarded = APIRouter(dependencies=[d for d in dependencies if d is not None])
 
+    def _slot(raw: str) -> str:
+        """The slot a route acts on: a provider (its default account) or an *added*
+        ``provider@account``. Anything else — an unknown provider, an account nobody added,
+        a malformed id — is a 404 before any store is touched."""
+        try:
+            return service.resolve(raw)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @guarded.post("/accounts/{provider}")
+    async def add_account(provider: str, label: str = _LABEL) -> RedirectResponse:
+        """Registers one more (still unconnected) account of a provider."""
+        base = _provider_or_404(provider)
+        try:
+            account = service.add_account(base, label.strip())
+        except Exception as error:
+            return _back(f"{base}: {error}", provider=base)
+        return _to_card(account.slot)
+
+    @guarded.post("/accounts/{slot}/remove")
+    async def remove_account(slot: str, confirm: str = _CONFIRM) -> RedirectResponse:
+        """Forgets an added account and deletes its credential. Only on an explicit,
+        matching confirmation — never as a side effect of anything else."""
+        target = _slot(slot)
+        if confirm != target:
+            return _back(
+                f"{target}: confirmation does not match; nothing was removed", provider=target
+            )
+        try:
+            service.remove_account(target)
+        except Exception as error:
+            return _back(f"{target}: {error}", provider=target)
+        return RedirectResponse(MOUNT_PATH + "/", status_code=303)
+
     @guarded.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         # If the local port has already caught a code, the connection is closed here. It
         # is what makes the flow automatic: the user authenticates, the page reloads, and
         # the card already shows as connected — with nothing pasted.
-        for provider in PROVIDER_IDS:
+        for base, account in service._slots():
+            slot = base if account == "default" else f"{base}@{account}"
             with contextlib.suppress(Exception):
-                await service.collect_local_callback(provider)
+                await service.collect_local_callback(slot)
         # Antigravity does not publish usage in the headers: it has to be asked for. A
         # failure here cannot hide the page — the other providers' cards are still valid,
         # and its own card shows the last known snapshot with its age.
@@ -144,7 +180,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
         Without the parameter it redirects as always: it is the path for whoever has
         JavaScript turned off, and what keeps the button working without any of this.
         """
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         request = service.begin(target)
         started = service.start_local_callback(target, request)
         if url:
@@ -154,7 +190,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     @guarded.post("/paste/{provider}")
     async def paste(provider: str, pasted: str = _PASTED) -> RedirectResponse:
         """Step 4: closes the connection with the pasted return URL."""
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         try:
             await service.complete(target, pasted.strip())
         except Exception as error:
@@ -164,7 +200,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     @guarded.post("/refresh/{provider}")
     async def refresh(provider: str) -> RedirectResponse:
         """Step 5: refreshes the token."""
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         try:
             await service.refresh(target)
         except Exception as error:
@@ -174,7 +210,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     @guarded.post("/discover/{provider}")
     async def discover(provider: str) -> RedirectResponse:
         """Step 6: lists what the subscription serves."""
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         try:
             await service.discover(target)
         except Exception as error:
@@ -184,7 +220,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     @guarded.post("/apply/{provider}")
     async def apply(provider: str, chosen: list[str] = _CHOSEN) -> RedirectResponse:
         """Step 6: injects into the Router what the user chose."""
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         try:
             result = service.apply(target, chosen)
         except Exception as error:
@@ -208,7 +244,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
         restores. The browser's `confirm()` is not enough: it does not survive a resend of
         the request.
         """
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         if confirm != target:
             return _back(
                 f"{target}: confirmation does not match; nothing was deleted", provider=target
@@ -229,7 +265,13 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
         request. None of those places is where it should stay, even with ten minutes of
         life.
         """
-        target = _provider_or_404(provider)
+        target = _slot(provider)
+        if "@" in target:
+            return _back(
+                f"{target}: the interceptor serves the default account; "
+                "paste the return URL for an added account",
+                provider=target,
+            )  # type: ignore[return-value]
         pairing = service.pair(target)
         await service.refresh_usage()
         return HTMLResponse(
@@ -244,6 +286,9 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
                 "providers": [
                     {
                         "provider": card.provider,
+                        "account": card.account,
+                        "account_label": card.account_label,
+                        "slot": card.slot,
                         "label": card.label,
                         "connected": card.connected,
                         "expires_in_s": card.expires_in_s,
@@ -437,7 +482,8 @@ def _page(
     pairing: tuple[ProviderId, str, str] | None = None,
 ) -> str:
     banner = "" if pairing is None else _pairing_panel(*pairing)
-    return _shell(banner + "\n".join(_card(card, service) for card in cards))
+    body = "\n".join(_card(card, service) for card in cards)
+    return _shell(banner + body + '\n<section class="card"><h2>Add account</h2>' + _add_forms() + "</section>")
 
 
 def _pairing_panel(provider: ProviderId, code: str, base_url: str) -> str:
@@ -501,12 +547,12 @@ def _usage(card: ProviderCard) -> str:
 def _card(card: ProviderCard, service: MySubsService) -> str:
     if not card.connected:
         return _CARD.format(
-            label=html.escape(card.label),
+            label=_title(card),
             badge='<span class="chip off">not connected</span>',
             usage="",
-            body=_CONNECT.format(provider=card.provider, base=MOUNT_PATH),
+            body=_CONNECT.format(provider=card.slot, base=MOUNT_PATH) + _remove(card),
             logo=PROVIDER_LOGO[card.provider],
-            provider=card.provider,
+            provider=card.slot,
         )
 
     badge = (
@@ -528,20 +574,20 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
         detail += " · renews automatically"
         renew = ""
     else:
-        renew = _RENEW.format(provider=card.provider, base=MOUNT_PATH)
+        renew = _RENEW.format(provider=card.slot, base=MOUNT_PATH)
 
-    disconnect = _DISCONNECT.format(provider=card.provider, base=MOUNT_PATH)
-    models = service.discovered.get(card.provider)
+    disconnect = _DISCONNECT.format(provider=card.slot, base=MOUNT_PATH) + _remove(card)
+    models = service.discovered.get(card.slot)
     if models is None:
         body = _DISCOVER.format(
-            provider=card.provider,
+            provider=card.slot,
             detail=html.escape(detail),
             base=MOUNT_PATH,
             renew=renew,
             disconnect=disconnect,
         )
     else:
-        chosen = set(service.selected.get(card.provider) or [])
+        chosen = set(service.selected.get(card.slot) or [])
         rows = "".join(
             _ROW.format(
                 name=html.escape(model.suggested_name),
@@ -566,7 +612,7 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
             for model in models
         )
         body = _APPLY.format(
-            provider=card.provider,
+            provider=card.slot,
             detail=html.escape(detail),
             rows=rows,
             base=MOUNT_PATH,
@@ -575,13 +621,55 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
         )
 
     return _CARD.format(
-        label=html.escape(card.label),
+        label=_title(card),
         badge=badge,
         usage=_usage(card),
         body=body,
         logo=PROVIDER_LOGO[card.provider],
-        provider=card.provider,
+        provider=card.slot,
     )
+
+
+def _title(card: ProviderCard) -> str:
+    """The card heading: the provider, plus the (escaped) account label of an added one."""
+    if card.account == "default":
+        return html.escape(card.label)
+    return f"{html.escape(card.label)} · {html.escape(card.account_label)}"
+
+
+def _remove(card: ProviderCard) -> str:
+    """Removing an added account: closed away, and it needs its name typed back by the
+    form's hidden field — the route refuses a mismatch. Never shown on the default card."""
+    if card.account == "default":
+        return ""
+    return _REMOVE.format(slot=card.slot, base=MOUNT_PATH)
+
+
+def _add_forms() -> str:
+    """One \"Add account\" form per provider, below the cards."""
+    return "".join(
+        _ADD.format(provider=p, label=html.escape(PROVIDER_LABELS[p]), base=MOUNT_PATH)
+        for p in PROVIDER_IDS
+    )
+
+
+_ADD = """<form class="paste add-account" method="post" action="{base}/accounts/{provider}">
+  <input name="label" maxlength="60" placeholder="Account name, e.g. Work" aria-label="Account name">
+  <button>Add account · {label}</button>
+</form>"""
+
+_REMOVE = """
+<details class="alt danger">
+  <summary>Remove this account</summary>
+  <p class="muted">Forgets this account and deletes only its own credential. Other accounts
+  of the provider are untouched.</p>
+  <form method="post" action="{base}/accounts/{slot}/remove"
+        onsubmit="return confirm('Remove this account? Coming back needs a new login.')">
+    <input type="hidden" name="confirm" value="{slot}">
+    <button class="danger">Remove account</button>
+  </form>
+</details>
+"""
 
 
 _BAR = """<div class="bar">
@@ -820,6 +908,7 @@ _SHELL = """<!doctype html>
     that does the separating, not a surface contrast. */
  .card{{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
    padding:1.25rem 1.5rem;margin-bottom:1rem}}
+ .add-account{{display:flex;gap:.5rem;flex-wrap:wrap;margin:.4rem 0}}
  .card header{{display:flex;align-items:center;gap:.6rem;margin-bottom:.9rem}}
  h2{{font-size:1rem;font-weight:600;margin:0}}
  .chip{{font-size:.7rem;font-weight:500;padding:.15rem .5rem;border-radius:9999px;
@@ -1109,7 +1198,7 @@ _SHELL = """<!doctype html>
   var ENDPOINTS = {endpoints};
 
   function statusUrl(provider) {{
-    return ENDPOINTS[provider] + "/mysubs-status";
+    return ENDPOINTS[provider.split("@")[0]] + "/mysubs-status";
   }}
 
    // A short probe: the goal is to know whether anyone is listening, not to wait on the

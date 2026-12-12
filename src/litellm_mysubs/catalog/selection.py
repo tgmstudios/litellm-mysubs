@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..credentials.accounts import DEFAULT_ACCOUNT, is_slot_key, slot_key, split_slot
 from ..credentials.store import PROVIDER_IDS, ProviderId
 
 DEFAULT_PATH = Path.home() / ".litellm" / "mysubs" / "models.json"
@@ -38,6 +39,11 @@ class Selection:
 
     provider: ProviderId
     deployments: list[dict[str, Any]]
+    account: str = DEFAULT_ACCOUNT
+
+    @property
+    def slot(self) -> str:
+        return slot_key(self.provider, self.account)
 
 
 def _upgraded(entry: dict[str, Any]) -> dict[str, Any]:
@@ -103,7 +109,8 @@ class SelectionStore:
 
         out: dict[str, list[dict[str, Any]]] = {}
         for provider, entries in providers.items():
-            if provider not in PROVIDER_IDS or not isinstance(entries, list):
+            # Keys are slot keys; older versions ignore the `provider@id` ones.
+            if not is_slot_key(str(provider)) or not isinstance(entries, list):
                 continue
             # A deployment without `model_name` is skipped: injecting it into the Router
             # blows up later, somewhere that no longer points at the file that caused it.
@@ -119,7 +126,12 @@ class SelectionStore:
     def all(self) -> list[Selection]:
         """Stored selections, in ``PROVIDER_IDS`` order so the result is deterministic."""
         data = self._load()
-        return [Selection(provider=p, deployments=data[p]) for p in PROVIDER_IDS if data.get(p)]
+        ordered = [*PROVIDER_IDS, *sorted(k for k in data if k not in PROVIDER_IDS)]
+        return [
+            Selection(provider=split_slot(k)[0], account=split_slot(k)[1], deployments=data[k])
+            for k in ordered
+            if data.get(k)
+        ]
 
     # -- writing ---------------------------------------------------------------
 
@@ -138,13 +150,13 @@ class SelectionStore:
             Path(tmp).unlink(missing_ok=True)
             raise
 
-    def save(self, provider: ProviderId, deployments: list[dict[str, Any]]) -> None:
-        """Replaces whatever exists for ``provider``, preserving the others."""
+    def save(self, provider: str, deployments: list[dict[str, Any]]) -> None:
+        """Replaces whatever exists for the slot ``provider``, preserving the others."""
         data = self._load()
         data[provider] = [dict(d) for d in deployments]
         self._write(data)
 
-    def drop(self, provider: ProviderId) -> None:
+    def drop(self, provider: str) -> None:
         data = self._load()
         if data.pop(provider, None) is not None:
             self._write(data)

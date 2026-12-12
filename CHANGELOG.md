@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19+tgm.1] - fork
+
+### Added
+
+- Multiple accounts per provider (Claude Code, Codex, Antigravity), admin UI only. The default
+  account, its storage keys and public model names are unchanged.
+
 ## [0.1.19] - 2026-10-09
 
 omp 18.8.6. Of the 39 upstream declarations that changed since 18.4.4, 18 are ported and

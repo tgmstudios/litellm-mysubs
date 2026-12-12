@@ -86,6 +86,9 @@ class RequestSpec:
     body: Mapping[str, Any]
     provider: Provider
     model: str
+    #: Which account of the provider the request belongs to (``default`` for the original
+    #: one). Only the 401 refresh reads it: the credential lives in that account's slot.
+    account: str = "default"
     #: Called exactly once per request, with the status and headers of the 2xx response
     #: the caller is served from — before its first event, and for `Transport.request`
     #: before the body is read. Never for an attempt that failed or was replayed: its
@@ -488,7 +491,12 @@ class Transport:
             status = response.status_code
             decision = self._decide(spec, status, body)
             if decision.action is Action.REFRESH_TOKEN and not call.refreshed:
-                token = await self._refresh(spec.provider) if self._refresh else None
+                if not self._refresh:
+                    token = None
+                elif spec.account == "default":
+                    token = await self._refresh(spec.provider)
+                else:
+                    token = await self._refresh(spec.provider, spec.account)  # type: ignore[call-arg]
                 if token:
                     call.headers["Authorization"] = f"Bearer {token}"
                     call.refreshed = True

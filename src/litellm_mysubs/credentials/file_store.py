@@ -21,8 +21,9 @@ import tempfile
 from pathlib import Path
 from typing import Any, Final
 
+from .accounts import is_slot_key, split_slot
 from .lock import file_lock
-from .store import Credential, CredentialStore, ProviderId
+from .store import PROVIDER_IDS, Credential, CredentialStore
 
 DEFAULT_PATH = Path.home() / ".litellm" / "mysubs" / "credentials.json"
 
@@ -78,16 +79,19 @@ class FileCredentialStore(CredentialStore):
             self._cache, self._seen = {}, None
             return
         raw: dict[str, Any] = json.loads(text or "{}")
+        # Keys are slot keys: `provider` for the default account, `provider@id` for the
+        # others. A key that is not exactly that is ignored, never interpreted. The
+        # credential carries the *base* provider, which the wire and OAuth code read.
         self._cache = {
-            provider: Credential(
-                provider=provider,  # type: ignore[arg-type]
+            slot: Credential(
+                provider=split_slot(slot)[0],
                 access_token=str(entry.get("access_token", "")),
                 refresh_token=str(entry.get("refresh_token", "")),
                 expires_at=float(entry.get("expires_at", 0) or 0),
                 project_id=str(entry.get("project_id", "")),
             )
-            for provider, entry in raw.items()
-            if isinstance(entry, dict) and entry.get("access_token")
+            for slot, entry in raw.items()
+            if isinstance(entry, dict) and entry.get("access_token") and is_slot_key(slot)
         }
         self._seen = seen
 
@@ -112,7 +116,12 @@ class FileCredentialStore(CredentialStore):
         if self._check(info) != self._seen:
             self._load()
 
-    def get(self, provider: ProviderId) -> Credential | None:
+    def slots(self) -> tuple[str, ...]:
+        self._sync()
+        extra = sorted(slot for slot in self._cache if slot not in PROVIDER_IDS)
+        return (*PROVIDER_IDS, *extra)
+
+    def get(self, provider: str) -> Credential | None:
         self._sync()
         return self._cache.get(provider)
 
@@ -150,13 +159,13 @@ class FileCredentialStore(CredentialStore):
             raise
         self._seen = seen
 
-    def set(self, provider: ProviderId, credential: Credential) -> None:
+    def set(self, provider: str, credential: Credential) -> None:
         with file_lock(self.path, timeout_s=_WRITE_LOCK_TIMEOUT_S):
             self._load()
             self._cache[provider] = credential
             self._write()
 
-    def delete(self, provider: ProviderId) -> None:
+    def delete(self, provider: str) -> None:
         with file_lock(self.path, timeout_s=_WRITE_LOCK_TIMEOUT_S):
             self._load()
             if self._cache.pop(provider, None) is not None:
@@ -164,7 +173,7 @@ class FileCredentialStore(CredentialStore):
 
     # omp: auth/sqlite-credential-store.ts :: tryUpdateAuthCredentialIfMatches
     def update_if_matches(
-        self, provider: ProviderId, expected: Credential, credential: Credential
+        self, provider: str, expected: Credential, credential: Credential
     ) -> bool:
         """Writes ``credential`` only while the file still holds ``expected``.
 
@@ -187,7 +196,7 @@ class FileCredentialStore(CredentialStore):
             return True
 
     # omp: auth/sqlite-credential-store.ts :: tryDisableAuthCredentialIfMatches
-    def delete_if_matches(self, provider: ProviderId, expected: Credential) -> bool:
+    def delete_if_matches(self, provider: str, expected: Credential) -> bool:
         """Removes the credential only while the file still holds ``expected``.
 
         It is how a dead grant is dropped without dropping the fresh one a peer or a login

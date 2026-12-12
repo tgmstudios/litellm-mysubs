@@ -316,6 +316,30 @@ models stay listed). Each probe is a billed turn, so discovery probes the models
 selected — all of them the first time, when nothing is — and lists the rest as unverified;
 a selected model the upstream refuses or retired comes back unticked, marked "not served".
 
+## Multiple accounts per provider (fork addition)
+
+Each provider can hold more than one subscription. The original card of each provider is the
+`default` account: its credential key, selection key and model names are unchanged, and
+nothing is migrated or rewritten.
+
+* The page has an "Add account" form per provider. Each added account gets its own card and
+  connects, discovers, applies, refreshes and disconnects independently (its own PKCE state,
+  token, refresh lock, usage reading, session caches and model selection).
+* Added accounts are stored in the same `credentials.json` / `models.json` under
+  `provider@account-id` keys (e.g. `openai-codex@work`); labels live in `accounts.json`
+  (no secrets). Older versions ignore the extra keys.
+* Model names (illustrative):
+  `mysubs/codex/<model>` (default, unchanged) and `mysubs/codex/<account-id>/<model>`;
+  likewise `mysubs/claudecode/...` and `mysubs/antigravity/...`. Deployments carry
+  `model_info.mysubs_account_id`; the account is read from the matched deployment only,
+  never from request data. There is no rotation, load-balancing or fallback between accounts.
+* Removing an added account needs an explicit confirmation and deletes only its own credential.
+* The interceptor (`mysubs-login`) serves default accounts only; use the paste step for added ones.
+* Native ChatGPT credentials are never imported.
+
+Upgrade: install over the old version; existing single accounts keep working as is.
+Design notes: `docs/plans/multiple-provider-accounts.md`.
+
 ## Development
 
 ```bash

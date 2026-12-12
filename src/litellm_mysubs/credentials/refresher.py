@@ -434,7 +434,7 @@ class RefreshReport:
     not distinguish that from "the sweep blew up before getting there".
     """
 
-    provider: ProviderId
+    provider: str
     renewed: bool
     reason: str
 
@@ -489,11 +489,18 @@ class BackgroundRefresher:
             # Rule 1 from the top of `store.py`, applied before even looking at the
             # credentials: this process reads from a source another one owns, and exchanging
             # a token here would invalidate the owner's copy.
-            return [RefreshReport(p, False, REASON_NOT_OWNER) for p in PROVIDER_IDS]
+            return [RefreshReport(p, False, REASON_NOT_OWNER) for p in self._slots()]
 
-        return list(await asyncio.gather(*(self._report(p, moment) for p in PROVIDER_IDS)))
+        # One entry per slot — each added account is renewed under its own lock, and a
+        # failure on one never touches another.
+        return list(await asyncio.gather(*(self._report(p, moment) for p in self._slots())))
 
-    async def _report(self, provider: ProviderId, now: float) -> RefreshReport:
+    def _slots(self) -> tuple[str, ...]:
+        """Every credential slot to look at: the three providers, plus added accounts."""
+        slots = getattr(self.store, "slots", None)
+        return tuple(slots()) if callable(slots) else PROVIDER_IDS
+
+    async def _report(self, provider: str, now: float) -> RefreshReport:
         try:
             return await self._sweep_one(provider, now)
         except LockBusyError:
@@ -503,7 +510,7 @@ class BackgroundRefresher:
         except Exception as exc:  # one failure does not bring the sweep down
             return RefreshReport(provider, False, _describe(exc))
 
-    async def _sweep_one(self, provider: ProviderId, now: float) -> RefreshReport:
+    async def _sweep_one(self, provider: str, now: float) -> RefreshReport:
         credential = self.store.get(provider)
         if credential is None:
             return RefreshReport(provider, False, REASON_NOT_CONNECTED)

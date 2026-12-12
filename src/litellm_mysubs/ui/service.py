@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from ..catalog.deployments import PUBLIC_PREFIX, to_deployments
+from ..catalog.deployments import account_prefix, to_deployments
 from ..catalog.discovery import DiscoveredModel, discover
 from ..catalog.selection import SelectionStore
 from ..catalog.usage import (
@@ -25,6 +25,13 @@ from ..catalog.usage import (
     from_headers,
 )
 from ..credentials import oauth
+from ..credentials.accounts import (
+    DEFAULT_ACCOUNT,
+    Account,
+    AccountRegistry,
+    InvalidAccountError,
+    split_slot,
+)
 from ..credentials.store import (
     PROVIDER_IDS,
     Credential,
@@ -79,6 +86,18 @@ class ProviderCard:
     #: always hiding it leaves a card with no action at all exactly where action is
     #: needed.
     auto_renews: bool = True
+    #: The account this card is about: ``default`` for the original card of each provider.
+    account: str = DEFAULT_ACCOUNT
+    #: Human label of an added account (not HTML-escaped; the renderer escapes it).
+    account_label: str = ""
+
+    @property
+    def slot(self) -> str:
+        """The key every flow runs on: the provider for the default card,
+        ``provider@account`` for an added one."""
+        if self.account == DEFAULT_ACCOUNT:
+            return self.provider
+        return f"{self.provider}@{self.account}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,14 +139,17 @@ class MySubsService:
     store: CredentialStore
     router_source: RouterSource
     client_factory: Any = httpx.AsyncClient
-    pending: dict[ProviderId, PendingAuth] = field(default_factory=dict)
-    discovered: dict[ProviderId, list[DiscoveredModel]] = field(default_factory=dict)
+    #: The dictionaries below are keyed by *slot key* (``provider`` or
+    #: ``provider@account``, see `credentials/accounts.py`), so two accounts of one provider
+    #: never share a pending login, a discovery, a selection or a usage reading.
+    pending: dict[str, PendingAuth] = field(default_factory=dict)
+    discovered: dict[str, list[DiscoveredModel]] = field(default_factory=dict)
     #: Last known usage per provider, updated on every response that carries headers.
-    usage: dict[ProviderId, UsageSnapshot] = field(default_factory=dict)
+    usage: dict[str, UsageSnapshot] = field(default_factory=dict)
     #: The user's choice per provider, retained between applications: the registry's
     #: `apply` replaces **every** plugin entry, so applying one provider has to reinject
     #: what was already chosen in the others.
-    selected: dict[ProviderId, list[str]] = field(default_factory=dict)
+    selected: dict[str, list[str]] = field(default_factory=dict)
     #: Pairing codes yet to be redeemed. It lives on the service and not in a global
     #: module because their validity is tied to this mounting: a restarted proxy must not
     #: honour a code issued by the previous instance.
@@ -142,6 +164,47 @@ class MySubsService:
     #: from scratch at every startup, and without this the user would find the page again
     #: with the subscriptions connected and no model served.
     selections: SelectionStore = field(default_factory=lambda: SelectionStore())
+    #: The non-secret list of added accounts.
+    accounts: AccountRegistry = field(default_factory=lambda: AccountRegistry())
+    #: Which slot opened the local callback port of each provider. The port is one per
+    #: provider (the provider registers a single redirect URI), so a second account's
+    #: login replaces the first's listener; the code that arrives belongs to its owner.
+    local_owner: dict[str, str] = field(default_factory=dict)
+
+    # -- accounts --------------------------------------------------------------
+
+    def add_account(self, provider: ProviderId, label: str) -> Account:
+        """Registers a new, still unconnected account of ``provider``."""
+        return self.accounts.add(provider, label)
+
+    def resolve(self, slot: str) -> str:
+        """``slot`` if it names the default account or an *added* one; ``LookupError``
+        otherwise. Every route goes through this, so a made-up or malformed account id
+        never reaches the store."""
+        try:
+            provider, account = split_slot(slot)
+        except InvalidAccountError as error:
+            raise LookupError(str(error)) from error
+        if account != DEFAULT_ACCOUNT and self.accounts.get(provider, account) is None:
+            raise LookupError(f"unknown account: {slot}")
+        return slot
+
+    def remove_account(self, slot: str) -> None:
+        """Disconnects an added account and forgets it. The default account cannot be
+        removed this way: it is the original card, and ``disconnect`` is its only exit."""
+        provider, account = split_slot(self.resolve(slot))
+        if account == DEFAULT_ACCOUNT:
+            raise ValueError("the default account cannot be removed")
+        self.disconnect(slot)
+        self.accounts.remove(provider, account)
+
+    def _slots(self) -> list[tuple[ProviderId, str]]:
+        """``(provider, account)`` of every card, the default first within each provider."""
+        out: list[tuple[ProviderId, str]] = []
+        for provider in PROVIDER_IDS:
+            out.append((provider, DEFAULT_ACCOUNT))
+            out.extend((provider, a.id) for a in self.accounts.list(provider))
+        return out
 
     # -- background refresh ----------------------------------------------------
 
@@ -178,8 +241,10 @@ class MySubsService:
         # this card would stop telling the truth with nothing failing.
         owns = bool(getattr(self.store, "owns_refresh", False))
         cards: list[ProviderCard] = []
-        for provider in PROVIDER_IDS:
-            credential = self._safe_get(provider)
+        labels = {(p, a.id): a.label for p in PROVIDER_IDS for a in self.accounts.list(p)}
+        for provider, account in self._slots():
+            slot = provider if account == DEFAULT_ACCOUNT else f"{provider}@{account}"
+            credential = self._safe_get(slot)
             cards.append(
                 ProviderCard(
                     provider=provider,
@@ -192,28 +257,30 @@ class MySubsService:
                     ),
                     stale=credential is not None and credential.is_expired(now=moment),
                     project_id="" if credential is None else credential.project_id,
-                    applied=applied.get(provider, 0),
-                    usage=self.usage.get(provider) or UsageSnapshot(),
-                    auto_renews=(
-                        owns and credential is not None and credential.expires_at > 0
-                    ),
+                    applied=applied.get(slot, 0),
+                    usage=self.usage.get(slot) or UsageSnapshot(),
+                    auto_renews=(owns and credential is not None and credential.expires_at > 0),
+                    account=account,
+                    account_label=labels.get((provider, account), ""),
                 )
             )
         return cards
 
-    def _applied_counts(self) -> dict[ProviderId, int]:
+    def _applied_counts(self) -> dict[str, int]:
         router = self.router_source()
         if router is None:
             return {}
-        counts: dict[ProviderId, int] = {}
+        counts: dict[str, int] = {}
         for deployment in ModelRegistry(router=router).managed():
             info = deployment.get("model_info") or {}
             provider = info.get("mysubs_provider")
             if provider in PROVIDER_IDS:
-                counts[provider] = counts.get(provider, 0) + 1
+                account = str(info.get("mysubs_account_id") or DEFAULT_ACCOUNT)
+                slot = provider if account == DEFAULT_ACCOUNT else f"{provider}@{account}"
+                counts[slot] = counts.get(slot, 0) + 1
         return counts
 
-    def _safe_get(self, provider: ProviderId) -> Credential | None:
+    def _safe_get(self, provider: str) -> Credential | None:
         """An unreadable credential cannot bring down the whole page.
 
         `FileCredentialStore` refuses to read a file with loose permissions — that is the
@@ -225,7 +292,7 @@ class MySubsService:
         except Exception:
             return None
 
-    def _require(self, provider: ProviderId) -> Credential:
+    def _require(self, provider: str) -> Credential:
         """The credential, or an error that names the missing step.
 
         `store.get` returns `None` for "not connected"; letting that through gave an
@@ -233,10 +300,18 @@ class MySubsService:
         """
         credential = self.store.get(provider)
         if credential is None:
-            raise LookupError(f"{PROVIDER_LABELS[provider]} is not connected")
+            raise LookupError(f"{self.describe(provider)} is not connected")
         return credential
 
-    def observe(self, provider: ProviderId, headers: Any) -> UsageSnapshot:
+    def describe(self, slot: str) -> str:
+        """A readable name of a slot, for messages."""
+        provider, account = split_slot(slot)
+        if account == DEFAULT_ACCOUNT:
+            return PROVIDER_LABELS[provider]
+        found = self.accounts.get(provider, account)
+        return f"{PROVIDER_LABELS[provider]} ({found.label if found else account})"
+
+    def observe(self, provider: str, headers: Any) -> UsageSnapshot:
         """Absorbs the headers of an upstream response.
 
         A subscription has no quota endpoint: the state only travels in the response
@@ -244,20 +319,21 @@ class MySubsService:
         no headers is no proof that usage changed, and clearing it would leave the card
         blinking between "no data" and the real value depending on the kind of request.
         """
-        snapshot = from_headers(provider, headers)
+        snapshot = from_headers(split_slot(provider)[0], headers)
         if snapshot.known:
             self.usage[provider] = snapshot
         return self.usage.get(provider) or UsageSnapshot()
 
     # -- connection ------------------------------------------------------------
 
-    def begin(self, provider: ProviderId) -> oauth.AuthRequest:
-        """Step 4: returns the URL to send the user to."""
-        request = oauth.begin(provider)
+    def begin(self, provider: str) -> oauth.AuthRequest:
+        """Step 4: returns the URL to send the user to. ``provider`` is a slot key; the
+        PKCE verifier and state stay tied to that slot."""
+        request = oauth.begin(split_slot(self.resolve(provider))[0])
         self.pending[provider] = PendingAuth(request=request, started_at=time.time())
         return request
 
-    async def complete(self, provider: ProviderId, pasted: str) -> Credential:
+    async def complete(self, provider: str, pasted: str) -> Credential:
         """Step 4: closes the connection with what the user pasted.
 
         It accepts the whole return URL, the bare code, or `code#state` — the normalisation
@@ -266,16 +342,18 @@ class MySubsService:
         waiting = self.pending.get(provider)
         if waiting is None:
             raise LookupError(
-                f"no connection in progress for {PROVIDER_LABELS[provider]}: "
+                f"no connection in progress for {self.describe(provider)}: "
                 "press Connect first"
             )
         async with self.client_factory() as client:
-            credential = await oauth.complete(provider, waiting.request, pasted, client=client)
+            credential = await oauth.complete(
+                split_slot(provider)[0], waiting.request, pasted, client=client
+            )
         self.store.set(provider, credential)
         del self.pending[provider]
         return credential
 
-    async def refresh(self, provider: ProviderId) -> Credential:
+    async def refresh(self, provider: str) -> Credential:
         """Step 5: refreshes and stores the rotated credential.
 
         Through the same lock and single-flight as every other renewal: a click racing a
@@ -288,7 +366,7 @@ class MySubsService:
 
     # -- interceptor -----------------------------------------------------------
 
-    def start_local_callback(self, provider: ProviderId, request: Any) -> bool:
+    def start_local_callback(self, provider: str, request: Any) -> bool:
         """Tries to open the callback port in **this** process. Returns whether it worked.
 
         It only serves when LiteLLM runs on the same machine as the browser — there the
@@ -300,9 +378,13 @@ class MySubsService:
 
         if self.local_flow is None:
             self.local_flow = LocalCallbackFlow()
-        return bool(self.local_flow.start(provider, request).started)
+        base = split_slot(provider)[0]
+        started = bool(self.local_flow.start(base, request).started)
+        if started:
+            self.local_owner[base] = provider
+        return started
 
-    async def collect_local_callback(self, provider: ProviderId) -> Credential | None:
+    async def collect_local_callback(self, provider: str) -> Credential | None:
         """Closes the connection if the local port has already caught the code. `None` if
         not yet.
 
@@ -311,20 +393,24 @@ class MySubsService:
         """
         if self.local_flow is None:
             return None
-        result = await self.local_flow.result(provider)
+        base = split_slot(provider)[0]
+        # The code belongs to the slot that opened the port, not to whichever card asks.
+        if self.local_owner.get(base, base) != provider:
+            return None
+        result = await self.local_flow.result(base)
         if result is None:
             return None
         waiting = self.pending.get(provider)
         if waiting is None:
             return None
         async with self.client_factory() as client:
-            credential = await oauth.complete(provider, waiting.request, result.code, client=client)
+            credential = await oauth.complete(base, waiting.request, result.code, client=client)
         self.store.set(provider, credential)
         self.pending.pop(provider, None)
         self.discovered.pop(provider, None)
         return credential
 
-    def pair(self, provider: ProviderId) -> Pairing:
+    def pair(self, provider: str) -> Pairing:
         """Issues the code that authorises a `mysubs-login` to deposit here.
 
         It exists because the callback server has to open on the machine the browser runs
@@ -337,9 +423,9 @@ class MySubsService:
         provider — compared with the key that administers the whole proxy, it is acceptable
         material to carry around a terminal.
         """
-        return self.pairings.issue(provider)
+        return self.pairings.issue(self.resolve(provider))  # type: ignore[arg-type]
 
-    def deposit(self, code: str, payload: Any) -> ProviderId:
+    def deposit(self, code: str, payload: Any) -> str:
         """Stores a credential handed over by `mysubs-login`.
 
         The provider comes from the **code**, not from the body: whoever redeems gets what
@@ -347,7 +433,7 @@ class MySubsService:
         connect Codex into a write over the Anthropic credential.
         """
         pairing = self.pairings.redeem(code)
-        credential = from_payload(pairing.provider, payload)
+        credential = from_payload(split_slot(pairing.provider)[0], payload)
         if credential is None:
             raise ValueError("the deposit carries no `access_token`")
         self.store.set(pairing.provider, credential)
@@ -359,7 +445,7 @@ class MySubsService:
 
     # -- models ----------------------------------------------------------------
 
-    async def fetch_usage(self, provider: ProviderId) -> UsageSnapshot:
+    async def fetch_usage(self, provider: str) -> UsageSnapshot:
         """Fetches usage from the provider's quota endpoint.
 
         All three have one. Measured against the real tokens: `/api/oauth/usage` at
@@ -373,7 +459,7 @@ class MySubsService:
         """
         credential = self._require(provider)
 
-        if provider != "google-antigravity":
+        if credential.provider != "google-antigravity":
             from ..catalog.usage_probe import probe
 
             async with self.client_factory() as client:
@@ -436,7 +522,8 @@ class MySubsService:
         A short TTL avoids asking on every load: the quota moves in minutes, not
         milliseconds, and one request per page refresh would be noise against the upstream.
         """
-        for provider in PROVIDER_IDS:
+        for base, account in self._slots():
+            provider = base if account == DEFAULT_ACCOUNT else f"{base}@{account}"
             if self._safe_get(provider) is None:
                 continue
             known = self.usage.get(provider)
@@ -445,7 +532,7 @@ class MySubsService:
             with suppress(Exception):
                 await self.fetch_usage(provider)
 
-    async def discover(self, provider: ProviderId) -> list[DiscoveredModel]:
+    async def discover(self, provider: str) -> list[DiscoveredModel]:
         """Step 6: lists what the subscription serves.
 
         On Google, what is already selected is probed — what serves traffic is what must be
@@ -461,17 +548,17 @@ class MySubsService:
         self.discovered[provider] = found
         return found
 
-    def _selected_wires(self, provider: ProviderId) -> frozenset[str]:
+    def _selected_wires(self, provider: str) -> frozenset[str]:
         """Wire names of what is stored for ``provider``: ``gemini/gemini-3-flash`` ->
         ``gemini-3-flash``."""
         return frozenset(
             str((d.get("litellm_params") or {}).get("model") or "").split("/", 1)[-1]
             for saved in self.selections.all()
-            if saved.provider == provider
+            if saved.slot == provider
             for d in saved.deployments
         )
 
-    def apply(self, provider: ProviderId, chosen: list[str]) -> ApplyResult:
+    def apply(self, provider: str, chosen: list[str]) -> ApplyResult:
         """Step 6: injects the chosen models into the Router.
 
         `chosen` are `suggested_name`s. A name that did not come from discovery is refused
@@ -503,12 +590,13 @@ class MySubsService:
         before = {
             str(d.get("model_name") or "")
             for saved in self.selections.all()
-            if saved.provider == provider
+            if saved.slot == provider
             for d in saved.deployments
         }
 
         self.selected[provider] = list(chosen)
-        mine = to_deployments([by_name[name] for name in chosen], provider)
+        base, account = split_slot(provider)
+        mine = to_deployments([by_name[name] for name in chosen], base, account=account)
         # Save before injecting. `registry.apply` replaces the plugin entries, and if the
         # process died between the injection and the write the Router would be left with
         # models the next startup would not know how to restore — exactly the state this
@@ -525,13 +613,13 @@ class MySubsService:
 
         after = {str(d.get("model_name") or "") for d in mine}
         return ApplyResult(
-            provider=provider,
+            provider=provider,  # type: ignore[arg-type]
             added=sorted(after - before),
             removed=sorted(before - after),
             total=total,
         )
 
-    def disconnect(self, provider: ProviderId) -> int:
+    def disconnect(self, provider: str) -> int:
         """Disconnects a subscription: deletes the credential and removes its models from
         the Router.
 
@@ -589,8 +677,8 @@ class MySubsService:
             # The names `apply` takes and the page ticks: without the subscription prefix
             # `public_name` adds. Restoring `model_name` left every checkbox unticked after a
             # restart, and applying that page removed every model.
-            prefix = PUBLIC_PREFIX[saved.provider]
-            self.selected[saved.provider] = [
+            prefix = account_prefix(saved.provider, saved.account)
+            self.selected[saved.slot] = [
                 str(d.get("model_name") or "").removeprefix(prefix) for d in saved.deployments
             ]
         if not deployments:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Final
 
+from ..credentials.accounts import DEFAULT_ACCOUNT, valid_account_id
 from ..credentials.store import ProviderId
 from .discovery import DiscoveredModel
 
@@ -94,7 +95,19 @@ PUBLIC_PREFIX: Final[dict[ProviderId, str]] = {
 }
 
 
-def public_name(model: DiscoveredModel, provider: ProviderId) -> str:
+def account_prefix(provider: ProviderId, account: str = DEFAULT_ACCOUNT) -> str:
+    """Public name prefix of one account: ``mysubs/codex/`` for the default account (the
+    name every earlier version served), ``mysubs/codex/<account-id>/`` for the others."""
+    if account == DEFAULT_ACCOUNT:
+        return PUBLIC_PREFIX[provider]
+    if not valid_account_id(account):
+        raise ValueError(f"invalid account id: {account!r}")
+    return f"{PUBLIC_PREFIX[provider]}{account}/"
+
+
+def public_name(
+    model: DiscoveredModel, provider: ProviderId, account: str = DEFAULT_ACCOUNT
+) -> str:
     """Public deployment name: the suggested one, with the subscription in front.
 
     Idempotent on purpose. `apply` runs over what has already been applied — the UI
@@ -102,12 +115,14 @@ def public_name(model: DiscoveredModel, provider: ProviderId) -> str:
     `mysubs_codex_mysubs_codex_gpt-6`, a name no client asked for and that the spend log
     would start recording.
     """
-    prefix = PUBLIC_PREFIX[provider]
+    prefix = account_prefix(provider, account)
     name = model.suggested_name
     return name if name.startswith(prefix) else f"{prefix}{name}"
 
 
-def to_deployment(model: DiscoveredModel, provider: ProviderId) -> dict[str, Any]:
+def to_deployment(
+    model: DiscoveredModel, provider: ProviderId, account: str = DEFAULT_ACCOUNT
+) -> dict[str, Any]:
     """A Router deployment from a discovered model.
 
     The two names are independent and neither is the other:
@@ -146,10 +161,13 @@ def to_deployment(model: DiscoveredModel, provider: ProviderId) -> dict[str, Any
     """
     family = wire_prefix(model, provider)
     info: dict[str, Any] = {"mysubs_provider": provider, "mysubs_verified": model.verified}
+    if account != DEFAULT_ACCOUNT:
+        # Read by the request path off the matched deployment — never from the request.
+        info["mysubs_account_id"] = account
     if model.max_output_tokens is not None:
         info["max_output_tokens"] = model.max_output_tokens
     return {
-        "model_name": public_name(model, provider),
+        "model_name": public_name(model, provider, account),
         "litellm_params": {
             "model": f"{family}/{model.wire_name}",
             "custom_llm_provider": family,
@@ -159,7 +177,11 @@ def to_deployment(model: DiscoveredModel, provider: ProviderId) -> dict[str, Any
 
 
 def to_deployments(
-    models: list[DiscoveredModel], provider: ProviderId, *, only_verified: bool = False
+    models: list[DiscoveredModel],
+    provider: ProviderId,
+    *,
+    only_verified: bool = False,
+    account: str = DEFAULT_ACCOUNT,
 ) -> list[dict[str, Any]]:
     """Convert a list, optionally only what was verified.
 
@@ -170,4 +192,4 @@ def to_deployments(
     already made during discovery — whatever was refused never gets here.
     """
     chosen = [m for m in models if m.verified] if only_verified else models
-    return [to_deployment(model, provider) for model in chosen]
+    return [to_deployment(model, provider, account) for model in chosen]
