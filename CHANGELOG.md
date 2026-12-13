@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (tgm fork)
+
+- **Stale Codex `client_version` hid new SKUs.** `CLIENT_VERSION` 0.159.0 -> 0.177.4: the
+  account catalog (measured on both connected accounts) now lists `gpt-6.3-astra`,
+  `gpt-6.2-sol` and `gpt-6.2-astra`, absent at 0.159.0.
+- **Curated Anthropic probe list was missing served models**: added `claude-opus-4-7`,
+  `claude-sonnet-5-5`, `claude-haiku-5-5` (account-listed, 200 on a 1-token probe).
+
 ## [0.1.19+tgm.1] - fork
 
 ### Added

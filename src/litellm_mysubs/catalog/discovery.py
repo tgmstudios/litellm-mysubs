@@ -139,12 +139,20 @@ CURATED_ANTHROPIC: Final[tuple[str, ...]] = (
     "claude-sonnet-5",
     "claude-fable-5",
     "claude-opus-4-8",
+    "claude-opus-4-7",
     "claude-opus-4-6",
+    "claude-sonnet-5-5",
     "claude-sonnet-4-6",
     "claude-opus-4-5",
     "claude-sonnet-4-5",
+    "claude-haiku-5-5",
     "claude-haiku-4-5",
 )
+# tgm fork 2026-12-13: `claude-opus-4-7`, `claude-sonnet-5-5` and `claude-haiku-5-5` are listed by
+# the account's own `/v1/models` and measured 200 with a `max_tokens=1` turn on the Max
+# account, so they join the list. `claude-fable-5`, `-5-1` and `-5-2` are listed too but
+# answered HTTP 429 (not `not_found_error`), which measures nothing: they stay out until
+# one answers 200.
 
 # Curated Codex list:
 #
