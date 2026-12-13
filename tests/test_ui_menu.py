@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 
 from litellm_mysubs.ui.menu import (
-    MENU_ENTRY,
+    _ENTRY_TEMPLATE,
     UI_PATH,
     find_menu_chunk,
     find_ui_root,
@@ -32,6 +32,29 @@ REAL_MENU = (
     '{key:"prompts",page:"prompts",label:"Prompts",icon:(0,a.jsx)(H.FileText,{...e0})},'
     '{key:"tag-management",page:"tag-management",label:"Tag Management"}]}]}]'
 )
+
+#: LiteLLM 1.113.3 build: different minified identifiers (`s`, `F.f`, `st`). The old fixed
+#: entry `(0,a.jsx)(V.KeyRound,...)` made the whole dashboard throw `a.jsx is not a function`.
+MENU_1_113 = (
+    '{key:"experimental",page:"experimental",label:"shell.nav.items.experimental",'
+    'icon:(0,s.jsx)(F.f,{...st}),children:[{key:"prompts",page:"prompts"}]}'
+)
+
+
+class TestIdentifiersFollowTheBuild:
+    def test_entry_reuses_the_parent_icon_of_this_build(self) -> None:
+        out = inject(MENU_1_113).chunk
+        assert '{key:"mysubs",page:"mysubs",label:"MySubs",icon:(0,s.jsx)(F.f,{...st}),' in out
+        assert "a.jsx" not in out and "KeyRound" not in out
+
+    def test_older_build_uses_its_own_identifiers(self) -> None:
+        out = inject(REAL_MENU).chunk
+        assert 'label:"MySubs",icon:(0,a.jsx)($.FlaskConical,{...e0}),' in out
+
+    def test_unrecognised_icon_shape_is_not_injected(self) -> None:
+        odd = '{key:"experimental",label:"x",icon:somethingElse(),children:[]}'
+        result = inject(odd)
+        assert not result.ok
 
 
 class TestAnchor:
@@ -61,7 +84,7 @@ class TestAnchor:
         """`/mysubs` is served by a FastAPI sub-app, not by a Next route: without
         `external_url` the SPA router tried to resolve it internally and showed its own
         404."""
-        assert f'external_url:"{UI_PATH}/"' in MENU_ENTRY
+        assert f'external_url:"{UI_PATH}/"' in _ENTRY_TEMPLATE.format(icon="x", path=UI_PATH)
 
     def test_injecting_twice_does_not_duplicate(self) -> None:
         once = inject(REAL_MENU).chunk
