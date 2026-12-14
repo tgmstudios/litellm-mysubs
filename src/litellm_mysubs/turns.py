@@ -47,6 +47,13 @@ def _discard_signature(call_id: str, signature: str) -> None:
 remember_signature: Callable[[str, str], None] = _discard_signature
 
 
+def signature_key(account: str, call_id: str) -> str:
+    """The cache key of a thought signature: the bare call id for the default account
+    (what earlier versions used), namespaced for an added one, so two accounts that happen
+    to see the same call id never read each other's signatures."""
+    return call_id if account == "default" else f"{account}\x1f{call_id}"
+
+
 def set_signature_sink(sink: Callable[[str, str], None]) -> None:
     """Points `remember_signature` at the process-wide cache."""
     global remember_signature
@@ -924,6 +931,7 @@ class _AntigravityReader:
     """
 
     __slots__ = (
+        "_account",
         "_block",
         "_buffering",
         "_error_finish",
@@ -949,8 +957,10 @@ class _AntigravityReader:
         wire_model: str,
         tool_names: frozenset[str] = frozenset(),
         session: antigravity.AntigravitySession | None = None,
+        account: str = "default",
     ) -> None:
         self._turn = turn
+        self._account = account
         self._wire_model = wire_model
         self._tool_names = tool_names
         self._session = session
@@ -1187,7 +1197,7 @@ class _AntigravityReader:
             {"type": "toolCall", "id": call_id, "name": name, "arguments": arguments}
         )
         if signature := part.get("thoughtSignature"):
-            remember_signature(call_id, str(signature))
+            remember_signature(signature_key(self._account, call_id), str(signature))
         index = self._tool_count
         self._tool_count += 1
         return [_tool_open_chunk(index, call_id, name), _tool_delta_chunk(index, arguments)]

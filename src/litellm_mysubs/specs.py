@@ -20,6 +20,7 @@ import httpx
 import litellm
 
 from .credentials import refresher
+from .credentials.accounts import DEFAULT_ACCOUNT, slot_key
 from .credentials.store import CredentialStore, ProviderId
 from .transport import antigravity_version, hosts
 from .transport.client import RequestSpec, Transport
@@ -42,6 +43,7 @@ class _State:
 
     __slots__ = (
         "catalog",
+        "catalogs",
         "native_turns",
         "original_acompletion",
         "original_completion",
@@ -75,6 +77,14 @@ class _State:
         #: more raised `ModelNotServedError` with the message "is not served by this
         #: account", when all eleven were in the account's real catalog.
         self.catalog = antigravity_models.ModelCatalog()
+        #: The catalog of each *added* Antigravity account, by account id. Two accounts of
+        #: one provider may serve different models, so they never share a catalog.
+        self.catalogs: dict[str, antigravity_models.ModelCatalog] = {}
+
+    def catalog_for(self, account: str) -> antigravity_models.ModelCatalog:
+        if account == DEFAULT_ACCOUNT:
+            return self.catalog
+        return self.catalogs.setdefault(account, antigravity_models.ModelCatalog())
 
 
 _state = _State()
@@ -99,7 +109,7 @@ def _transport() -> Transport:
     return _state.transport
 
 
-async def _refresh(provider: str) -> str | None:
+async def _refresh(provider: str, account: str = DEFAULT_ACCOUNT) -> str | None:
     """The token to retry with after a 401.
 
     `refresher.recover` decides, in omp's order: a token another worker already put in the
@@ -116,7 +126,9 @@ async def _refresh(provider: str) -> str | None:
         return None
     try:
         credential = await refresher.recover(
-            store, _PROVIDER_IDS[provider], client_factory=httpx.AsyncClient
+            store,
+            slot_key(_PROVIDER_IDS[provider], account),
+            client_factory=httpx.AsyncClient,
         )
     except Exception:
         return None
@@ -127,10 +139,11 @@ _PROVIDER_IDS: Final[dict[str, ProviderId]] = {
     "codex": "openai-codex",
     "antigravity": "google-antigravity",
     "anthropic": "anthropic",
+    "opencode-go": "opencode-go",
 }
 
 
-async def _access_token(provider: str) -> str:
+async def _access_token(provider: str, account: str = DEFAULT_ACCOUNT) -> str:
     """The token to use on the request, renewed before it expires if needed.
 
     Renewing here instead of waiting for the 401 saves one round trip to the upstream per
@@ -153,7 +166,9 @@ async def _access_token(provider: str) -> str:
     """
     store = _state.store
     credential = (
-        await refresher.fresh(store, _PROVIDER_IDS[provider], client_factory=httpx.AsyncClient)
+        await refresher.fresh(
+            store, slot_key(_PROVIDER_IDS[provider], account), client_factory=httpx.AsyncClient
+        )
         if store is not None
         else None
     )
@@ -176,6 +191,20 @@ def _remember_signature(call_id: str, signature: str) -> None:
         signatures.popitem(last=False)
 
 
+class _ScopedSignatures:
+    """Read view of the signature cache for one added account (`get` only is needed)."""
+
+    def __init__(self, account: str) -> None:
+        self._account = account
+
+    def get(self, call_id: str, default: str | None = None) -> str | None:
+        return _state.signatures.get(f"{self._account}\x1f{call_id}", default)
+
+
+def _scoped_signatures(account: str) -> Any:
+    return _state.signatures if account == DEFAULT_ACCOUNT else _ScopedSignatures(account)
+
+
 def _remember_native_turn(key: str, turn: codex.NativeTurn) -> None:
     native_turns = _state.native_turns
     native_turns[key] = turn
@@ -190,7 +219,17 @@ set_signature_sink(_remember_signature)
 set_native_turn_sink(_remember_native_turn)
 
 
-def _observe_codex_usage(headers: Mapping[str, str]) -> None:
+def replay_account(account: str, chatgpt_account: str | None) -> str | None:
+    """What the replay scope of a Codex turn is bound to: the ChatGPT account id from the
+    token, and — for an added account — the slot too, so one account's kept responses are
+    never replayed into another's request even if both tokens named the same ChatGPT
+    account. The default account's value is the one earlier versions used."""
+    if account == DEFAULT_ACCOUNT:
+        return chatgpt_account
+    return f"{account}\x1f{chatgpt_account or ''}"
+
+
+def _observe_codex_usage(headers: Mapping[str, str], account: str = DEFAULT_ACCOUNT) -> None:
     """Hands the response's `x-codex-*` quota headers to the usage the UI shows.
 
     omp ingests them on every Codex response (`usage/openai-codex.ts ::
@@ -203,19 +242,25 @@ def _observe_codex_usage(headers: Mapping[str, str]) -> None:
 
         service = shared_service()
         if service is not None:
-            service.observe("openai-codex", headers)
+            service.observe(slot_key("openai-codex", account), headers)
 
 
 # omp: providers/openai-codex-responses.ts :: createCodexRequestContext
-async def _codex_spec(model: str, messages: list[Any], extra: dict[str, Any]) -> RequestSpec:
+async def _codex_spec(
+    model: str, messages: list[Any], extra: dict[str, Any], account: str = DEFAULT_ACCOUNT
+) -> RequestSpec:
     # No output caps to strip: `build_request_body` builds the body from scratch and does
     # not read `max_tokens`/`max_output_tokens`/`max_completion_tokens` from the kwargs. The
     # original had to delete them because it passed the kwargs on; here they never reach
     # the wire.
-    token = await _access_token("codex")
+    token = await (_access_token("codex") if account == DEFAULT_ACCOUNT else _access_token("codex", account))
     # One identity per request, shared by the body's `client_metadata` and the headers,
     # as omp builds it once and hands it to both.
     session_id = codex.session_key(model, messages, extra.get("tools"), extra)
+    if account != DEFAULT_ACCOUNT:
+        # The conversation's cache identity is per account: a prompt cache or turn state
+        # of one subscription means nothing to another.
+        session_id = f"{session_id}~{account}"
     context = codex.request_context(
         session_id, messages, model=codex.resolve_model(model), token=token
     )
@@ -227,7 +272,7 @@ async def _codex_spec(model: str, messages: list[Any], extra: dict[str, Any]) ->
         session_id=session_id,
         metadata=context.metadata,
         native_turns=_state.native_turns,
-        account=codex.account_id(token),
+        account=replay_account(account, codex.account_id(token)),
     )
     headers = codex.build_headers(
         token,
@@ -241,7 +286,7 @@ async def _codex_spec(model: str, messages: list[Any], extra: dict[str, Any]) ->
 
     def on_response(status: int, response_headers: Mapping[str, str]) -> None:
         context.on_response(status, response_headers)
-        _observe_codex_usage(response_headers)
+        _observe_codex_usage(response_headers, account)
 
     return RequestSpec(
         url=CODEX_URL,
@@ -249,11 +294,14 @@ async def _codex_spec(model: str, messages: list[Any], extra: dict[str, Any]) ->
         body=body,
         provider="codex",
         model=model,
+        account=account,
         on_response=on_response,
     )
 
 
-async def _refresh_catalog(token: str, project_id: str) -> antigravity_models.ModelCatalog:
+async def _refresh_catalog(
+    token: str, project_id: str, account: str = DEFAULT_ACCOUNT
+) -> antigravity_models.ModelCatalog:
     """The Antigravity catalog, with `ModelCatalog`'s own TTL.
 
     A failure here returns whatever there is — empty the first time. That is deliberate:
@@ -261,7 +309,7 @@ async def _refresh_catalog(token: str, project_id: str) -> antigravity_models.Mo
     request goes through instead of dying because the catalog did not answer. The opposite
     would let an outage of the catalog endpoint disable every model at once.
     """
-    catalog = _state.catalog
+    catalog = _state.catalog_for(account)
     if catalog.is_fresh():
         return catalog
     with contextlib.suppress(Exception):
@@ -282,18 +330,19 @@ async def _refresh_catalog(token: str, project_id: str) -> antigravity_models.Mo
 
 # omp: auth-gateway/session-state.ts :: sessionKeys
 def _antigravity_session(
-    model: str, messages: list[Any], extra: dict[str, Any]
+    model: str, messages: list[Any], extra: dict[str, Any], account: str = DEFAULT_ACCOUNT
 ) -> antigravity.AntigravitySession:
     """The conversation's Antigravity state, keyed like omp's gateway keys provider state:
     the model, then the client's session key or the one derived from the conversation (the
     same derivation Codex uses, `codex.session_key`)."""
     session = codex.session_key(model, messages, extra.get("tools"), extra)
-    return antigravity.antigravity_session(f"{model}\x00{session}")
+    prefix = "" if account == DEFAULT_ACCOUNT else f"{account}\x00"
+    return antigravity.antigravity_session(f"{prefix}{model}\x00{session}")
 
 
 # omp: providers/google-gemini-cli.ts :: streamGoogleGeminiCli
 async def _antigravity_spec(
-    model: str, messages: list[Any], extra: dict[str, Any]
+    model: str, messages: list[Any], extra: dict[str, Any], account: str = DEFAULT_ACCOUNT
 ) -> tuple[RequestSpec, antigravity.AntigravitySession]:
     """The request, and the conversation state its reader commits the response id to.
 
@@ -302,9 +351,13 @@ async def _antigravity_spec(
     must still send the current one.
     """
     await antigravity_version.ensure_version()
-    token = await _access_token("antigravity")
+    token = await (
+        _access_token("antigravity")
+        if account == DEFAULT_ACCOUNT
+        else _access_token("antigravity", account)
+    )
     store = _state.store
-    credential = store.get("google-antigravity") if store else None
+    credential = store.get(slot_key("google-antigravity", account)) if store else None
     project_id = credential.project_id if credential else ""
     body = antigravity.build_payload(
         model,
@@ -312,9 +365,9 @@ async def _antigravity_spec(
         project_id=project_id,
         tools=extra.get("tools"),
         extra=extra,
-        thought_signatures=_state.signatures,
-        catalog=await _refresh_catalog(token, project_id),
-        session=(session := _antigravity_session(model, messages, extra)),
+        thought_signatures=_scoped_signatures(account),
+        catalog=await _refresh_catalog(token, project_id, *(() if account == DEFAULT_ACCOUNT else (account,))),
+        session=(session := _antigravity_session(model, messages, extra, account)),
     )
     headers = {
         "Authorization": f"Bearer {token}",
@@ -328,6 +381,7 @@ async def _antigravity_spec(
         body=body,
         provider="antigravity",
         model=model,
+        account=account,
     )
     return spec, session
 

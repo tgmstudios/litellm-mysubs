@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any, Final
 import litellm
 import litellm.main
 
+from .credentials.accounts import DEFAULT_ACCOUNT, valid_account_id
 from .credentials.store import ProviderId
 from .observability import (
     _WIRE_MODEL_KEY,
@@ -48,6 +49,7 @@ from .observability import (
 from .turns import (
     StreamError,
 )
+from . import opencode_go
 from .wire import anthropic
 
 if TYPE_CHECKING:
@@ -116,6 +118,25 @@ def provider_of_deployment(router: Any, model: str) -> ProviderId | None:
         if declared in _PROVIDER_IDS.values():
             return declared
     return None
+
+
+def account_of_deployment(router: Any, model: str) -> str:
+    """The account of our deployment for `model`: ``model_info.mysubs_account_id``, or the
+    default account when the entry has none (everything earlier versions wrote).
+
+    It is read from the deployment the Router matched and from nowhere else: a request body,
+    its metadata or a header never chooses which subscription pays for the call. A value
+    that is not a valid account id is ignored rather than trusted.
+    """
+    for deployment in getattr(router, "model_list", None) or []:
+        if not isinstance(deployment, dict) or deployment.get("model_name") != model:
+            continue
+        info = deployment.get("model_info") or {}
+        if info.get(_PROVIDER_KEY) not in _PROVIDER_IDS.values():
+            continue
+        account = info.get("mysubs_account_id")
+        return account if isinstance(account, str) and valid_account_id(account) else DEFAULT_ACCOUNT
+    return DEFAULT_ACCOUNT
 
 
 def wire_model_of_deployment(router: Any, model: str) -> str | None:
@@ -375,6 +396,7 @@ async def _delegate_kwargs(
     provider: ProviderId | None = None,
     native_system: bool = False,
     output_ceiling: int | None = None,
+    account: str = DEFAULT_ACCOUNT,
 ) -> dict[str, Any]:
     """Kwargs for the original, with the Claude prompt applied when it is a Claude model.
 
@@ -392,12 +414,20 @@ async def _delegate_kwargs(
     model's, read off the deployment where there is one (`output_ceiling_of_deployment`).
     """
     model = str(kwargs.get("model") or "")
+    if provider == "opencode-go":
+        return opencode_go.delegate_kwargs(
+            kwargs, await _access_token("opencode-go", account)
+        )
     if provider is not None and provider != "anthropic":
         return kwargs
     return anthropic.build_request(
         kwargs,
         model,
-        await _access_token("anthropic"),
+        await (
+            _access_token("anthropic")
+            if account == DEFAULT_ACCOUNT
+            else _access_token("anthropic", account)
+        ),
         native_system=native_system,
         output_ceiling=output_ceiling,
     )
@@ -429,6 +459,7 @@ async def _wrapped_router_acompletion(
     # has the information, and it is the only way to tell Anthropic's `claude-sonnet-4-6`
     # from the namesake served by Antigravity.
     declared = provider_of_deployment(self, model)
+    account = account_of_deployment(self, model)
     if declared is None and is_operator_deployment(self, model):
         with _operators_call():
             return await original(self, model=model, messages=messages, stream=stream, **kwargs)
@@ -437,6 +468,7 @@ async def _wrapped_router_acompletion(
     wire = wire_model_of_deployment(self, model)
     served = await dispatch(
         provider=declared,
+        account=account,
         model=model,
         messages=messages,
         stream=stream,
@@ -449,6 +481,7 @@ async def _wrapped_router_acompletion(
         {"model": model, "messages": messages, **kwargs},
         provider=declared,
         output_ceiling=output_ceiling_of_deployment(self, model),
+        account=account,
     )
     delegated.pop("model", None)
     delegated.pop("messages", None)
@@ -496,7 +529,10 @@ def _credential_onto_deployments(
         if not isinstance(info, dict) or not isinstance(params, dict):
             continue
         if _is_marked(deployment):
-            if info.get(_PROVIDER_KEY) != _PROVIDER_IDS["anthropic"]:
+            if info.get(_PROVIDER_KEY) not in (
+                _PROVIDER_IDS["anthropic"],
+                _PROVIDER_IDS["opencode-go"],
+            ):
                 continue
         elif declared is not None or _carries_own_credentials(deployment):
             continue
@@ -555,10 +591,22 @@ def bind_responses_route(router: Any) -> bool:
         # public one with no provider — no icon, and no rate to price it against.
         wire = wire_model_of_deployment(router, model)
         served = await dispatch_responses(
-            provider=declared, **{_WIRE_MODEL_KEY: wire}, **kwargs
+            provider=declared,
+            account=account_of_deployment(router, model),
+            **{_WIRE_MODEL_KEY: wire},
+            **kwargs,
         )
         if served is not None:
             return served
+        if declared == "opencode-go":
+            # An API-key provider: the key still has to reach the deployment, and Go
+            # wants its session header on every route.
+            delegated = opencode_go.delegate_kwargs(
+                kwargs,
+                await _access_token("opencode-go", account_of_deployment(router, model)),
+            )
+            _credential_onto_deployments(router, model, delegated, declared)
+            return await original(**delegated)
         return await original(**kwargs)
 
     _state.rebound_routers[key] = (router, original)
@@ -624,8 +672,9 @@ def bind_messages_route(router: Any) -> bool:
             # Same as the other two routes: the wire name is only available here, and the
             # spend log needs it to price the call and draw a provider icon.
             wire = wire_model_of_deployment(router, model)
+            account = account_of_deployment(router, model)
             served = await dispatch_messages(
-                provider=declared, **{_WIRE_MODEL_KEY: wire}, **kwargs
+                provider=declared, account=account, **{_WIRE_MODEL_KEY: wire}, **kwargs
             )
             if served is not None:
                 return served
@@ -638,6 +687,7 @@ def bind_messages_route(router: Any) -> bool:
                 provider=declared,
                 native_system=True,
                 output_ceiling=output_ceiling_of_deployment(router, model),
+                account=account,
             )
             aliases = _pop_aliases(delegated)
             _credential_onto_deployments(router, model, delegated, declared)

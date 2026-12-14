@@ -296,6 +296,7 @@ document the conflict and fix it upstream.
 | Claude Max | `mysubs/claudecode/` | Messages | 5h / 7d, from response headers + `/api/oauth/usage` |
 | ChatGPT Plus (Codex) | `mysubs/codex/` | Responses API | 5h / 7d, from response headers + `wham/usage` |
 | Google Antigravity | `mysubs/antigravity/` | Cloud Code | `:retrieveUserQuotaSummary`, falling back to the catalog |
+| OpenCode Go | `mysubs/opencode-go/` | OpenAI chat completions at `https://opencode.ai/inference/go/v1` | `GET /v1/usage` (5h / weekly / monthly) |
 
 On the wire that means `api.anthropic.com/v1/messages`,
 `chatgpt.com/backend-api/codex/responses`, and `:streamGenerateContent` on
@@ -315,6 +316,61 @@ from there, and a name in the catalog is not a promise that the account serves i
 models stay listed). Each probe is a billed turn, so discovery probes the models already
 selected — all of them the first time, when nothing is — and lists the rest as unverified;
 a selected model the upstream refuses or retired comes back unticked, marked "not served".
+
+## Multiple accounts per provider (fork addition)
+
+Each provider can hold more than one subscription. The original card of each provider is the
+`default` account: its credential key, selection key and model names are unchanged, and
+nothing is migrated or rewritten.
+
+* The page has an "Add account" form per provider. Each added account gets its own card and
+  connects, discovers, applies, refreshes and disconnects independently (its own PKCE state,
+  token, refresh lock, usage reading, session caches and model selection).
+* Added accounts are stored in the same `credentials.json` / `models.json` under
+  `provider@account-id` keys (e.g. `openai-codex@work`); labels live in `accounts.json`
+  (no secrets). Older versions ignore the extra keys.
+* Model names (illustrative):
+  `mysubs/codex/<model>` (default, unchanged) and `mysubs/codex/<account-id>/<model>`;
+  likewise `mysubs/claudecode/...` and `mysubs/antigravity/...`. Deployments carry
+  `model_info.mysubs_account_id`; the account is read from the matched deployment only,
+  never from request data. There is no rotation, load-balancing or fallback between accounts.
+* Removing an added account needs an explicit confirmation and deletes only its own credential.
+* The interceptor (`mysubs-login`) serves default accounts only; use the paste step for added ones.
+* Native ChatGPT credentials are never imported.
+
+Upgrade: install over the old version; existing single accounts keep working as is.
+Design notes: `docs/plans/multiple-provider-accounts.md`.
+
+## Usage API (read-only)
+
+`GET /mysubs/api/usage` returns per-account quota windows from the existing quota probes
+(cached 60 s, concurrent reads coalesced; one provider failing does not affect others).
+Unknown usage is `null`, never zero. No tokens, emails or raw provider errors are returned.
+
+Auth: the normal admin session/key, or an optional dedicated read-only key set on the proxy
+as `MYSUBS_USAGE_API_KEY`, sent as `Authorization: Bearer ...`. That key opens this one route
+only (not `/api/state`, the page, or any action) and is never read from the query string.
+Without the variable only admins can read it.
+
+```bash
+curl -H "Authorization: Bearer $MYSUBS_USAGE_API_KEY" https://proxy.example/mysubs/api/usage
+```
+```powershell
+Invoke-RestMethod -Uri https://proxy.example/mysubs/api/usage `
+  -Headers @{ Authorization = "Bearer $env:MYSUBS_USAGE_API_KEY" }
+```
+
+Illustrative, fictional response:
+
+```json
+{"schema_version": 1, "generated_at": "2026-01-01T12:00:00Z", "cache_ttl_s": 60.0,
+ "accounts": [{"slot": "openai-codex@work", "account_id": "work", "provider": "openai-codex",
+   "provider_label": "ChatGPT Plus (Codex)", "label": "Work", "connection": "connected",
+   "plan": "plus", "credits_balance": null, "observed_at": "2026-01-01T11:59:40Z",
+   "stale": false, "usage_status": "ok",
+   "windows": [{"label": "5h", "used_percent": 12.0, "resets_at": "2026-01-01T15:00:00Z"}]}]}
+```
+`usage_status` is `ok`, `unknown`, `error` or `not_connected`.
 
 ## Development
 
@@ -412,3 +468,14 @@ request, and the only way to know why the quota ran out.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## OpenCode Go
+
+API-key provider (id `opencode-go`), not OAuth. Set `OPENCODE_API_KEY` (or store a credential
+for `opencode-go`; no refresh, no expiry). Models come from `GET /v1/models` (not probed: a
+probe is a paid request) and are served as `mysubs/opencode-go/<id>` through LiteLLM's OpenAI
+client with the deployment's `api_base`. Every request carries a mysubs `User-Agent` and a stable
+`x-opencode-session` (the client's own session key if it sent one, else derived from the
+conversation), as Go's docs ask. Usage: `catalog/opencode_go_usage.py` (`parse`, `probe`) reads
+the official `/v1/usage` meters — `rolling` (5h), `weekly` (resets Monday 00:00 UTC), `monthly`
+(billing cycle) — with each `resetsAt`.

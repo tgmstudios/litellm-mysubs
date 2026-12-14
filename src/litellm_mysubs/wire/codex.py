@@ -154,8 +154,14 @@ ORIGINATOR: Final = "omp"
 #: omp 18.4.4 raised it to 0.159.0: the gate ignores a model's own
 #: `minimal_client_version` — GPT-6.1 Sol declares 0.153.0, yet `/models` omits it at
 #: 0.155.1 and lists it at 0.159.0 (pi-catalog `wire/codex.ts`).
+#:
+#: tgm fork 2026-12-13: 0.159.0 had gone stale. Measured against two real `plus` accounts
+#: (`/backend-api/codex/models?client_version=<v>`): 0.159.0 -> 8 selectable models;
+#: 0.177.4 (npm `@openai/codex` latest) -> 11, adding `gpt-6.3-astra` (declares
+#: `minimal_client_version` 0.177.0), `gpt-6.2-sol` and `gpt-6.2-astra` (0.166.0). The
+#: older versions hide those slugs from discovery and `/responses` gates the same way.
 # omp= wire/codex.ts :: CODEX_CLIENT_VERSION = "0.159.0"
-CLIENT_VERSION: Final = "0.159.0"
+CLIENT_VERSION: Final = "0.177.4"
 
 # omp: wire/codex.ts :: OPENAI_HEADER_VALUES
 BETA_RESPONSES: Final = "responses=experimental"

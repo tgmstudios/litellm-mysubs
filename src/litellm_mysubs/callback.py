@@ -167,9 +167,25 @@ class MySubs(_base()):  # type: ignore[misc]
         if not headers:
             return
         model = str((data or {}).get("model", ""))
-        provider = _provider_of(model)
+        provider = _slot_of(model, service) or _provider_of(model)
         if provider:
             service.observe(provider, headers)
+
+
+def _slot_of(model: str, service: Any) -> str | None:
+    """The slot of an *added* account, read off its namespaced public name
+    (``mysubs/codex/<account-id>/<model>``). ``None`` for every default-account name, so
+    those keep their original attribution."""
+    from .catalog.deployments import PUBLIC_PREFIX
+    from .credentials.accounts import valid_account_id
+
+    for provider, prefix in PUBLIC_PREFIX.items():
+        if not model.startswith(prefix):
+            continue
+        account, sep, _rest = model[len(prefix) :].partition("/")
+        if sep and valid_account_id(account) and service.accounts.get(provider, account):
+            return f"{provider}@{account}"
+    return None
 
 
 def _provider_of(model: str) -> ProviderId | None:

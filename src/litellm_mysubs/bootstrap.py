@@ -94,7 +94,9 @@ class Bootstrap:
         plugin with no credentials has to be indistinguishable from an absent one.
         """
         try:
-            return any(store.get(provider) is not None for provider in _providers())
+            slots = getattr(store, "slots", None)
+            keys = tuple(slots()) if callable(slots) else _providers()
+            return any(store.get(slot) is not None for slot in keys)
         except Exception:
             # An unreadable store is no proof that credentials exist.
             return False

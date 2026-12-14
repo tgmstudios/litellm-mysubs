@@ -24,6 +24,7 @@ from typing import Any, Final, NoReturn, Protocol, TypeVar, cast
 
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
+from .credentials.accounts import DEFAULT_ACCOUNT
 from .credentials.store import ProviderId
 from .observability import (
     TRANSLATED_ERRORS,
@@ -36,6 +37,7 @@ from .observability import (
     _translate_errors,
 )
 from .observability import _wrap_stream as _wrap_stream
+from . import specs as specs_module
 from .specs import _antigravity_spec, _codex_spec, _transport
 from .transport.client import RequestSpec
 from .turns import (
@@ -190,7 +192,10 @@ def _codex_reader(spec: RequestSpec, model: str, turn: _Turn) -> _CodexReader:
     """The reader for one Codex attempt; its finished response is kept for replay under
     the account and wire model the request went out with (`codex.NativeTurn`)."""
     wire_model = str(spec.body.get("model") or model)
-    scope = codex.replay_scope(spec.headers.get("chatgpt-account-id"), wire_model)
+    scope = codex.replay_scope(
+        specs_module.replay_account(spec.account, spec.headers.get("chatgpt-account-id")),
+        wire_model,
+    )
     return _CodexReader(turn, wire_model=wire_model, replay_scope=scope)
 
 
@@ -202,6 +207,7 @@ def _antigravity_reader(
         wire_model=str(spec.body.get("model") or model),
         tool_names=_antigravity_tool_names(spec),
         session=session,
+        account=spec.account,
     )
 
 
@@ -264,9 +270,17 @@ async def _replaying_whitespace_loops(attempt: Callable[[], Awaitable[_T]]) -> _
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-async def _codex_turn(model: str, messages: list[Any], extra: dict[str, Any]) -> ModelResponse:
+def _acct(account: str) -> tuple[str, ...]:
+    """The account as a trailing positional, only when it is not the default — so the
+    default path calls everything exactly as it did before accounts existed."""
+    return () if account == DEFAULT_ACCOUNT else (account,)
+
+
+async def _codex_turn(
+    model: str, messages: list[Any], extra: dict[str, Any], account: str = DEFAULT_ACCOUNT
+) -> ModelResponse:
     async def attempt() -> ModelResponse:
-        spec = await _codex_spec(model, messages, extra)
+        spec = await _codex_spec(model, messages, extra, *_acct(account))
         turn = _Turn()
         return await _served_turn(spec, _codex_reader(spec, model, turn), turn, model, extra)
 
@@ -274,10 +288,10 @@ async def _codex_turn(model: str, messages: list[Any], extra: dict[str, Any]) ->
 
 
 async def _antigravity_turn(
-    model: str, messages: list[Any], extra: dict[str, Any]
+    model: str, messages: list[Any], extra: dict[str, Any], account: str = DEFAULT_ACCOUNT
 ) -> ModelResponse:
     async def attempt() -> ModelResponse:
-        spec, session = await _antigravity_spec(model, messages, extra)
+        spec, session = await _antigravity_spec(model, messages, extra, *_acct(account))
         turn = _Turn()
         reader = _antigravity_reader(spec, model, turn, session)
         return await _served_turn(spec, reader, turn, model, extra)
@@ -286,18 +300,18 @@ async def _antigravity_turn(
 
 
 async def _codex_stream(
-    model: str, messages: list[Any], extra: dict[str, Any]
+    model: str, messages: list[Any], extra: dict[str, Any], account: str = DEFAULT_ACCOUNT
 ) -> AsyncIterator[ModelResponseStream]:
-    spec = await _codex_spec(model, messages, extra)
+    spec = await _codex_spec(model, messages, extra, *_acct(account))
     turn = _Turn()
     async for chunk in _served_stream(spec, _codex_reader(spec, model, turn), turn, model, extra):
         yield chunk
 
 
 async def _antigravity_stream(
-    model: str, messages: list[Any], extra: dict[str, Any]
+    model: str, messages: list[Any], extra: dict[str, Any], account: str = DEFAULT_ACCOUNT
 ) -> AsyncIterator[ModelResponseStream]:
-    spec, session = await _antigravity_spec(model, messages, extra)
+    spec, session = await _antigravity_spec(model, messages, extra, *_acct(account))
     turn = _Turn()
     reader = _antigravity_reader(spec, model, turn, session)
     async for chunk in _served_stream(spec, reader, turn, model, extra):
@@ -312,7 +326,9 @@ def _raise_translated(error: Exception, model: str, kwargs: dict[str, Any]) -> N
     raise translated from error
 
 
-async def dispatch_responses(*, provider: ProviderId | None = None, **kwargs: Any) -> Any:
+async def dispatch_responses(
+    *, provider: ProviderId | None = None, account: str = DEFAULT_ACCOUNT, **kwargs: Any
+) -> Any:
     """``/v1/responses`` counterpart of `dispatch`; ``None`` means "not mine".
 
     Anthropic has no branch for the same reason it has none in `dispatch` — LiteLLM's
@@ -365,9 +381,9 @@ async def dispatch_responses(*, provider: ProviderId | None = None, **kwargs: An
 
     def chunks() -> AsyncIterator[ModelResponseStream]:
         return (
-            _antigravity_stream(model, turn_messages, converted)
+            _antigravity_stream(model, turn_messages, converted, *_acct(account))
             if is_gemini
-            else _codex_stream(model, turn_messages, converted)
+            else _codex_stream(model, turn_messages, converted, *_acct(account))
         )
 
     try:
@@ -457,7 +473,9 @@ async def _responses_turn(chunks: AsyncIterator[ModelResponseStream], model: str
     return ResponsesAPIResponse.model_validate(terminal["response"])
 
 
-async def dispatch_messages(*, provider: ProviderId | None = None, **kwargs: Any) -> Any:
+async def dispatch_messages(
+    *, provider: ProviderId | None = None, account: str = DEFAULT_ACCOUNT, **kwargs: Any
+) -> Any:
     """``/v1/messages`` counterpart of `dispatch`; ``None`` means "not mine".
 
     All three subscriptions are served, because a client that speaks Messages should not
@@ -509,15 +527,15 @@ async def dispatch_messages(*, provider: ProviderId | None = None, **kwargs: Any
     try:
         if kwargs.get("stream"):
             chunks = (
-                _antigravity_stream(model, converted["messages"], converted)
+                _antigravity_stream(model, converted["messages"], converted, *_acct(account))
                 if is_gemini
-                else _codex_stream(model, converted["messages"], converted)
+                else _codex_stream(model, converted["messages"], converted, *_acct(account))
             )
             return _wrap_messages_stream(chunks, model, kwargs)
         turn = (
-            _antigravity_turn(model, converted["messages"], converted)
+            _antigravity_turn(model, converted["messages"], converted, *_acct(account))
             if is_gemini
-            else _codex_turn(model, converted["messages"], converted)
+            else _codex_turn(model, converted["messages"], converted, *_acct(account))
         )
         response = await _logged(turn, kwargs)
     except TRANSLATED_ERRORS as error:
@@ -635,7 +653,9 @@ async def _wrap_messages_stream(
         await events.aclose()
 
 
-async def dispatch(*, provider: ProviderId | None = None, **kwargs: Any) -> Any:
+async def dispatch(
+    *, provider: ProviderId | None = None, account: str = DEFAULT_ACCOUNT, **kwargs: Any
+) -> Any:
     """Serves the request if the model belongs to one of our subscriptions; ``None`` if not.
 
     ``None`` is the only way to say "not mine" without fabricating a response: the caller
@@ -660,11 +680,13 @@ async def dispatch(*, provider: ProviderId | None = None, **kwargs: Any) -> Any:
             _stamp_logging_identity(model, kwargs)
             if streaming:
                 return _wrap_stream(
-                    _translate_errors(_antigravity_stream(model, messages, kwargs), model, kwargs),
+                    _translate_errors(
+                        _antigravity_stream(model, messages, kwargs, *_acct(account)), model, kwargs
+                    ),
                     model,
                     kwargs,
                 )
-            return await _logged(_antigravity_turn(model, messages, kwargs), kwargs)
+            return await _logged(_antigravity_turn(model, messages, kwargs, *_acct(account)), kwargs)
 
         # After Gemini: `codex.is_codex_model` matches any name containing "gpt-", and a
         # hypothetical "gemini-gpt" belongs to Google.
@@ -672,11 +694,13 @@ async def dispatch(*, provider: ProviderId | None = None, **kwargs: Any) -> Any:
             _stamp_logging_identity(model, kwargs)
             if streaming:
                 return _wrap_stream(
-                    _translate_errors(_codex_stream(model, messages, kwargs), model, kwargs),
+                    _translate_errors(
+                        _codex_stream(model, messages, kwargs, *_acct(account)), model, kwargs
+                    ),
                     model,
                     kwargs,
                 )
-            return await _logged(_codex_turn(model, messages, kwargs), kwargs)
+            return await _logged(_codex_turn(model, messages, kwargs, *_acct(account)), kwargs)
     except TRANSLATED_ERRORS as error:
         _raise_translated(error, model, kwargs)
 

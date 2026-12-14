@@ -11,14 +11,16 @@ import contextlib
 import html
 import json
 import os
+import time
 import urllib.parse
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from ..credentials.store import PROVIDER_IDS, ProviderId
 from .auth import admin_dependency
+from .usage_api import UsageApi, authorize
 from .service import PROVIDER_LABELS, MySubsService, ProviderCard
 from .throttle import Throttle, client_origin, retry_after
 
@@ -59,8 +61,10 @@ MOUNT_PATH = mount_path()
 #: Form fields as singletons: `Form(...)` as a default is evaluated at import time and
 #: ruff refuses it in signatures (B008).
 _PASTED: Any = Form(...)
+_KEY: Any = Form(...)
 _CHOSEN: Any = Form(default=[])
 _CONFIRM: Any = Form(default="")
+_LABEL: Any = Form(default="")
 
 
 def _provider_or_404(raw: str) -> ProviderId:
@@ -118,14 +122,49 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     # can never hand over what it went to fetch.
     guarded = APIRouter(dependencies=[d for d in dependencies if d is not None])
 
+    def _slot(raw: str) -> str:
+        """The slot a route acts on: a provider (its default account) or an *added*
+        ``provider@account``. Anything else — an unknown provider, an account nobody added,
+        a malformed id — is a 404 before any store is touched."""
+        try:
+            return service.resolve(raw)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @guarded.post("/accounts/{provider}")
+    async def add_account(provider: str, label: str = _LABEL) -> RedirectResponse:
+        """Registers one more (still unconnected) account of a provider."""
+        base = _provider_or_404(provider)
+        try:
+            account = service.add_account(base, label.strip())
+        except Exception as error:
+            return _back(f"{base}: {error}", provider=base)
+        return _to_card(account.slot)
+
+    @guarded.post("/accounts/{slot}/remove")
+    async def remove_account(slot: str, confirm: str = _CONFIRM) -> RedirectResponse:
+        """Forgets an added account and deletes its credential. Only on an explicit,
+        matching confirmation — never as a side effect of anything else."""
+        target = _slot(slot)
+        if confirm != target:
+            return _back(
+                f"{target}: confirmation does not match; nothing was removed", provider=target
+            )
+        try:
+            service.remove_account(target)
+        except Exception as error:
+            return _back(f"{target}: {error}", provider=target)
+        return RedirectResponse(MOUNT_PATH + "/", status_code=303)
+
     @guarded.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         # If the local port has already caught a code, the connection is closed here. It
         # is what makes the flow automatic: the user authenticates, the page reloads, and
         # the card already shows as connected — with nothing pasted.
-        for provider in PROVIDER_IDS:
+        for base, account in service._slots():
+            slot = base if account == "default" else f"{base}@{account}"
             with contextlib.suppress(Exception):
-                await service.collect_local_callback(provider)
+                await service.collect_local_callback(slot)
         # Antigravity does not publish usage in the headers: it has to be asked for. A
         # failure here cannot hide the page — the other providers' cards are still valid,
         # and its own card shows the last known snapshot with its age.
@@ -144,7 +183,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
         Without the parameter it redirects as always: it is the path for whoever has
         JavaScript turned off, and what keeps the button working without any of this.
         """
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         request = service.begin(target)
         started = service.start_local_callback(target, request)
         if url:
@@ -154,17 +193,28 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     @guarded.post("/paste/{provider}")
     async def paste(provider: str, pasted: str = _PASTED) -> RedirectResponse:
         """Step 4: closes the connection with the pasted return URL."""
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         try:
             await service.complete(target, pasted.strip())
         except Exception as error:
             return _back(f"{target}: {error}", provider=target)
         return _to_card(target)
 
+    @guarded.post("/key/{provider}")
+    async def save_key(provider: str, key: str = _KEY) -> RedirectResponse:
+        """Saves an API-key credential (OpenCode Go, any account). The key is read from the
+        POST body only and never echoed into a redirect, log or error message."""
+        target = _slot(provider)
+        try:
+            service.save_key(target, key)
+        except Exception as error:
+            return _back(f"{target}: {type(error).__name__}", provider=target)
+        return _to_card(target)
+
     @guarded.post("/refresh/{provider}")
     async def refresh(provider: str) -> RedirectResponse:
         """Step 5: refreshes the token."""
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         try:
             await service.refresh(target)
         except Exception as error:
@@ -174,7 +224,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     @guarded.post("/discover/{provider}")
     async def discover(provider: str) -> RedirectResponse:
         """Step 6: lists what the subscription serves."""
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         try:
             await service.discover(target)
         except Exception as error:
@@ -184,7 +234,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
     @guarded.post("/apply/{provider}")
     async def apply(provider: str, chosen: list[str] = _CHOSEN) -> RedirectResponse:
         """Step 6: injects into the Router what the user chose."""
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         try:
             result = service.apply(target, chosen)
         except Exception as error:
@@ -208,7 +258,7 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
         restores. The browser's `confirm()` is not enough: it does not survive a resend of
         the request.
         """
-        target = _provider_or_404(provider)
+        target = _slot(provider)
         if confirm != target:
             return _back(
                 f"{target}: confirmation does not match; nothing was deleted", provider=target
@@ -229,7 +279,13 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
         request. None of those places is where it should stay, even with ten minutes of
         life.
         """
-        target = _provider_or_404(provider)
+        target = _slot(provider)
+        if "@" in target:
+            return _back(
+                f"{target}: the interceptor serves the default account; "
+                "paste the return URL for an added account",
+                provider=target,
+            )  # type: ignore[return-value]
         pairing = service.pair(target)
         await service.refresh_usage()
         return HTMLResponse(
@@ -244,6 +300,9 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
                 "providers": [
                     {
                         "provider": card.provider,
+                        "account": card.account,
+                        "account_label": card.account_label,
+                        "slot": card.slot,
                         "label": card.label,
                         "connected": card.connected,
                         "expires_in_s": card.expires_in_s,
@@ -267,6 +326,21 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
                 },
             }
         )
+
+    # The usage route sits on its own router: only it may accept the read-only key, and it
+    # runs the admin guard itself otherwise. The admin router above is untouched.
+    usage_api = UsageApi(service)
+    guard_dep = next((d for d in dependencies if d is not None), None)
+
+    async def usage_gate(request: Request) -> None:
+        await authorize(request, guard_dep)
+
+    usage_gate.__annotations__["request"] = Request
+
+    @app.get("/api/usage", dependencies=[Depends(usage_gate)])
+    async def usage() -> JSONResponse:
+        """Per-account quota windows, cached 60 s. Read-only."""
+        return JSONResponse(await usage_api.read(), headers={"Cache-Control": "no-store"})
 
     # One limiter per app: the deposit is the only route outside the guard, and the only
     # one that consults it. It lives in `build_app` so each proxy (and each test) has its
@@ -372,7 +446,7 @@ def _shell(body: str) -> str:
     """
     from ..credentials import oauth
 
-    endpoints = {p: oauth.callback_origin(p) for p in PROVIDER_IDS}
+    endpoints = {p: oauth.callback_origin(p) for p in PROVIDER_IDS if p != "opencode-go"}
     return _SHELL.format(body=body, endpoints=json.dumps(endpoints))
 
 
@@ -400,7 +474,7 @@ def _back(message: str, *, provider: str = "") -> RedirectResponse:
     position zero, and the user who pressed a button on the third card loses sight of both
     the card and the message they just triggered.
     """
-    target = f"{MOUNT_PATH}/?error={html.escape(message)}"
+    target = f"{MOUNT_PATH}/?error={urllib.parse.quote(html.escape(message), safe='')}"
     if not provider:
         return RedirectResponse(target, status_code=303)
     return RedirectResponse(f"{target}&card={provider}#{provider}", status_code=303)
@@ -437,7 +511,8 @@ def _page(
     pairing: tuple[ProviderId, str, str] | None = None,
 ) -> str:
     banner = "" if pairing is None else _pairing_panel(*pairing)
-    return _shell(banner + "\n".join(_card(card, service) for card in cards))
+    body = "\n".join(_card(card, service) for card in cards)
+    return _shell(banner + body + '\n<section class="card"><h2>Add account</h2>' + _add_forms() + "</section>")
 
 
 def _pairing_panel(provider: ProviderId, code: str, base_url: str) -> str:
@@ -454,6 +529,53 @@ def _pairing_panel(provider: ProviderId, code: str, base_url: str) -> str:
     return _PAIRING.format(
         command=html.escape(command), provider=html.escape(PROVIDER_LABELS[provider])
     )
+
+
+def _epoch(value: Any) -> float | None:
+    """A positive finite epoch in seconds, or None (missing, bool, junk, <=0)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")) or value <= 0:
+        return None
+    return float(value)
+
+
+def _time_tag(epoch: float, kind: str) -> str:
+    """UTC text for no-JS; the script rewrites it to local time plus a countdown."""
+    import datetime as _dt
+
+    try:
+        text = _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (OverflowError, OSError, ValueError):
+        return ""
+    return (
+        f'<time class="when" data-epoch="{int(epoch)}" data-kind="{kind}" '
+        f'datetime="{int(epoch)}">{html.escape(text)}</time>'
+    )
+
+
+def _reset_html(resets_at: Any, remaining: float | None) -> str:
+    epoch = _epoch(resets_at)
+    if epoch is None:
+        return "reset time unknown"
+    tag = _time_tag(epoch, "reset")
+    if epoch <= time.time():
+        return f"reset {tag}"
+    return f"resets in {_duration(remaining or 0)} · {tag}"
+
+
+def _banked(rc: Any) -> str:
+    """Banked Codex resets: the count, then each listed expiry (or `no expiry`)."""
+    if rc is None:
+        return ""
+    text = f"{rc.available_count} banked reset{'' if rc.available_count == 1 else 's'}"
+    parts = [
+        f"{html.escape(k)} " + ("no expiry" if e is None else f"expires {_time_tag(e, 'bank')}")
+        for k, e in rc.credits
+    ]
+    if parts:
+        text += " (" + ", ".join(parts) + ")"
+    return text
 
 
 def _usage(card: ProviderCard) -> str:
@@ -485,7 +607,7 @@ def _usage(card: ProviderCard) -> str:
                 label=html.escape(window.label),
                 pct=f"{pct:.0f}",
                 tone=tone,
-                resets=html.escape(f"resets in {_duration(resets)}") if resets else "",
+                resets=_reset_html(window.resets_at, resets),
             )
         )
     meta = []
@@ -493,20 +615,26 @@ def _usage(card: ProviderCard) -> str:
         meta.append(f"plan {html.escape(card.usage.plan)}")
     if card.usage.credits_balance:
         meta.append(f"{html.escape(card.usage.credits_balance)} credits")
+    banked = _banked(card.usage.reset_credits)
+    if banked:
+        meta.append(banked)
     age = card.usage.age_s()
     meta.append("now" if age < 60 else f"{int(age // 60)} min ago")
-    return _USAGE.format(bars="".join(bars), meta=html.escape(" · ".join(meta)))
+    return _USAGE.format(bars="".join(bars), meta=" · ".join(meta))
 
 
 def _card(card: ProviderCard, service: MySubsService) -> str:
     if not card.connected:
         return _CARD.format(
-            label=html.escape(card.label),
+            label=_title(card),
             badge='<span class="chip off">not connected</span>',
             usage="",
-            body=_CONNECT.format(provider=card.provider, base=MOUNT_PATH),
-            logo=PROVIDER_LOGO[card.provider],
-            provider=card.provider,
+            body=(_CONNECT_KEY if card.provider == "opencode-go" else _CONNECT).format(
+                provider=card.slot, base=MOUNT_PATH
+            )
+            + _remove(card),
+            logo=PROVIDER_LOGO.get(card.provider, ""),
+            provider=card.slot,
         )
 
     badge = (
@@ -528,20 +656,20 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
         detail += " · renews automatically"
         renew = ""
     else:
-        renew = _RENEW.format(provider=card.provider, base=MOUNT_PATH)
+        renew = _RENEW.format(provider=card.slot, base=MOUNT_PATH)
 
-    disconnect = _DISCONNECT.format(provider=card.provider, base=MOUNT_PATH)
-    models = service.discovered.get(card.provider)
+    disconnect = _DISCONNECT.format(provider=card.slot, base=MOUNT_PATH) + _remove(card)
+    models = service.discovered.get(card.slot)
     if models is None:
         body = _DISCOVER.format(
-            provider=card.provider,
+            provider=card.slot,
             detail=html.escape(detail),
             base=MOUNT_PATH,
             renew=renew,
             disconnect=disconnect,
         )
     else:
-        chosen = set(service.selected.get(card.provider) or [])
+        chosen = set(service.selected.get(card.slot) or [])
         rows = "".join(
             _ROW.format(
                 name=html.escape(model.suggested_name),
@@ -566,7 +694,7 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
             for model in models
         )
         body = _APPLY.format(
-            provider=card.provider,
+            provider=card.slot,
             detail=html.escape(detail),
             rows=rows,
             base=MOUNT_PATH,
@@ -575,13 +703,55 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
         )
 
     return _CARD.format(
-        label=html.escape(card.label),
+        label=_title(card),
         badge=badge,
         usage=_usage(card),
         body=body,
-        logo=PROVIDER_LOGO[card.provider],
-        provider=card.provider,
+        logo=PROVIDER_LOGO.get(card.provider, ""),
+        provider=card.slot,
     )
+
+
+def _title(card: ProviderCard) -> str:
+    """The card heading: the provider, plus the (escaped) account label of an added one."""
+    if card.account == "default":
+        return html.escape(card.label)
+    return f"{html.escape(card.label)} · {html.escape(card.account_label)}"
+
+
+def _remove(card: ProviderCard) -> str:
+    """Removing an added account: closed away, and it needs its name typed back by the
+    form's hidden field — the route refuses a mismatch. Never shown on the default card."""
+    if card.account == "default":
+        return ""
+    return _REMOVE.format(slot=card.slot, base=MOUNT_PATH)
+
+
+def _add_forms() -> str:
+    """One \"Add account\" form per provider, below the cards."""
+    return "".join(
+        _ADD.format(provider=p, label=html.escape(PROVIDER_LABELS[p]), base=MOUNT_PATH)
+        for p in PROVIDER_IDS
+    )
+
+
+_ADD = """<form class="paste add-account" method="post" action="{base}/accounts/{provider}">
+  <input name="label" maxlength="60" placeholder="Account name, e.g. Work" aria-label="Account name">
+  <button>Add account · {label}</button>
+</form>"""
+
+_REMOVE = """
+<details class="alt danger">
+  <summary>Remove this account</summary>
+  <p class="muted">Forgets this account and deletes only its own credential. Other accounts
+  of the provider are untouched.</p>
+  <form method="post" action="{base}/accounts/{slot}/remove"
+        onsubmit="return confirm('Remove this account? Coming back needs a new login.')">
+    <input type="hidden" name="confirm" value="{slot}">
+    <button class="danger">Remove account</button>
+  </form>
+</details>
+"""
 
 
 _BAR = """<div class="bar">
@@ -666,6 +836,23 @@ _CONNECT = """
 </details>
 """
 
+#: OpenCode Go has no OAuth: the credential is the API key from opencode.ai.
+_CONNECT_KEY = """
+<p class="muted">OpenCode Go uses an API key, not a browser sign-in.</p>
+<ol class="steps">
+  <li><span class="muted">Create or copy your key at
+    <a href="https://opencode.ai/auth" target="_blank" rel="noopener">opencode.ai/auth</a>
+    (subscribe to the Go plan first).</span></li>
+  <li>
+    <form method="post" action="{base}/key/{provider}" class="paste">
+      <input name="key" type="password" placeholder="OpenCode Go API key"
+        autocomplete="off" spellcheck="false">
+      <button class="primary">Save key</button>
+    </form>
+  </li>
+</ol>
+"""
+
 _PAIRING = """<section class="card pair">
   <header><h2>Token interceptor</h2>
     <span class="chip unk">valid for 10 minutes</span></header>
@@ -736,6 +923,7 @@ PROVIDER_LOGO: dict[ProviderId, str] = {
     "anthropic": "/ui/assets/logos/anthropic.svg",
     "openai-codex": "/ui/assets/logos/openai_small.svg",
     "google-antigravity": "/ui/assets/logos/google.svg",
+    "opencode-go": "",
 }
 
 _CARD = """<section class="card" id="{provider}">
@@ -820,6 +1008,7 @@ _SHELL = """<!doctype html>
     that does the separating, not a surface contrast. */
  .card{{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
    padding:1.25rem 1.5rem;margin-bottom:1rem}}
+ .add-account{{display:flex;gap:.5rem;flex-wrap:wrap;margin:.4rem 0}}
  .card header{{display:flex;align-items:center;gap:.6rem;margin-bottom:.9rem}}
  h2{{font-size:1rem;font-weight:600;margin:0}}
  .chip{{font-size:.7rem;font-weight:500;padding:.15rem .5rem;border-radius:9999px;
@@ -839,6 +1028,12 @@ _SHELL = """<!doctype html>
  .fill.cool{{background:var(--cool)}} .fill.warm{{background:var(--warm)}}
  .fill.hot{{background:var(--hot)}}
  .resets{{font-size:.7rem;color:var(--muted);margin-top:.25rem}}
+ .when{{font-variant-numeric:tabular-nums;color:var(--foreground);opacity:.85}}
+ .when.warn{{color:var(--warn-fg);font-weight:600;opacity:1}}
+ .logo:not([src]),.logo[src=""]{{display:none}}
+ a{{color:var(--primary)}}
+ .bar{{transition:opacity .2s}} .fill{{transition:width .4s ease}}
+ @media (max-width:520px){{body{{padding:1rem .75rem}} .card{{padding:1rem}}}}
  .stamp{{font-size:.72rem;color:var(--muted);margin:0 0 1rem}}
  .nodata{{font-size:.78rem;color:var(--muted);margin:0 0 1rem;font-style:italic}}
  form{{display:inline-block;margin:0 .5rem .5rem 0}}
@@ -944,6 +1139,29 @@ _SHELL = """<!doctype html>
 <div id="error"></div>
 {body}
 </div>
+<script>
+ // Local time and live countdown for every <time data-epoch>; the server text is UTC.
+ (function () {{
+   var fmt = new Intl.DateTimeFormat(undefined, {{dateStyle: "medium", timeStyle: "short"}});
+   function left(s) {{
+     if (s <= 0) return "now";
+     if (s < 3600) return Math.floor(s / 60) + " min";
+     if (s < 86400) return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min";
+     return Math.floor(s / 86400) + " d " + Math.floor(s % 86400 / 3600) + " h";
+   }}
+   function tick() {{
+     var now = Date.now() / 1000;
+     document.querySelectorAll("time[data-epoch]").forEach(function (el) {{
+       var e = +el.dataset.epoch, d = e - now;
+       el.textContent = fmt.format(new Date(e * 1000)) + " (" +
+         (d <= 0 ? left(-d) + " ago" : "in " + left(d)) + ")";
+       el.classList.toggle("warn", el.dataset.kind === "bank" && d < 72 * 3600);
+       el.title = new Date(e * 1000).toISOString();
+     }});
+   }}
+   tick(); setInterval(tick, 30000);
+ }})();
+</script>
 <dialog id="done">
   <h3>Models applied</h3>
   <div id="done-body"></div>
@@ -1109,7 +1327,7 @@ _SHELL = """<!doctype html>
   var ENDPOINTS = {endpoints};
 
   function statusUrl(provider) {{
-    return ENDPOINTS[provider] + "/mysubs-status";
+    return ENDPOINTS[provider.split("@")[0]] + "/mysubs-status";
   }}
 
    // A short probe: the goal is to know whether anyone is listening, not to wait on the

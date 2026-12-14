@@ -19,12 +19,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
-ProviderId = Literal["anthropic", "openai-codex", "google-antigravity"]
+ProviderId = Literal["anthropic", "openai-codex", "google-antigravity", "opencode-go"]
 
 PROVIDER_IDS: Final[tuple[ProviderId, ...]] = (
     "anthropic",
     "openai-codex",
     "google-antigravity",
+    "opencode-go",
 )
 
 # omp: auth/refresh.ts :: OAUTH_REFRESH_SKEW_MS
@@ -73,20 +74,26 @@ class CredentialStore(ABC):
     owns_refresh: bool = False
 
     @abstractmethod
-    def get(self, provider: ProviderId) -> Credential | None:
+    def get(self, provider: str) -> Credential | None:
         """Current credential, or ``None`` if the provider is not connected."""
 
     @abstractmethod
-    def set(self, provider: ProviderId, credential: Credential) -> None:
+    def set(self, provider: str, credential: Credential) -> None:
         """Persists a credential. Raises ``ReadOnlyStoreError`` if the store is read-only."""
 
     @abstractmethod
-    def delete(self, provider: ProviderId) -> None:
+    def delete(self, provider: str) -> None:
         """Removes a provider's credential."""
 
     @abstractmethod
     def reload(self) -> bool:
         """Re-reads the source. Returns ``True`` if anything changed since the last read."""
+
+    def slots(self) -> tuple[str, ...]:
+        """Every credential slot this store may hold: the three default providers, plus the
+        ``provider@account`` slots of stores that support several accounts (see
+        `accounts.py`). A store without that support has only the defaults."""
+        return PROVIDER_IDS
 
     def connected(self) -> tuple[ProviderId, ...]:
         """Providers with a credential present."""

@@ -42,27 +42,30 @@ from typing import Any, Final
 #: with two sources diverged silently, and the symptom would be a button pointing at a 404.
 from .app import MOUNT_PATH as UI_PATH
 
-#: The item to inject. `external_url` because the page is not a Next route: without it the
-#: SPA router tried to resolve `mysubs` as an internal page and showed its 404.
+#: The item to inject, as a template. `{icon}` is the **parent item's own icon expression**,
+#: copied verbatim from the chunk being patched.
 #:
-#: `V.KeyRound` and not the parent item's `$.FlaskConical`: a subscription is a credential,
-#: and that is the icon LiteLLM itself uses in «Virtual Keys». The `V` namespace is not our
-#: choice — each icon in the bundle lives in its own, and using one that is not in **that
-#: chunk** gives a menu item that blows up on render. Verified: `V.KeyRound` is in
-#: `0c63y7umyjwi-.js`, the same file the entry is injected into.
-MENU_ENTRY: Final = (
-    '{key:"mysubs",page:"mysubs",label:"MySubs",'
-    "icon:(0,a.jsx)(V.KeyRound,{...e0}),"
-    f'external_url:"{UI_PATH}/"}},'
+#: Why not a fixed `(0,a.jsx)(V.KeyRound,...)`: minified identifiers (`a`, `V`, `s`...) are
+#: assigned per build. A hard-coded pair valid for one LiteLLM build resolves, in another, to
+#: an unrelated module, and `(0,a.jsx)` throws `is not a function` while the menu constant
+#: is evaluated: the **whole dashboard** fails to load ("This page couldn't load"), not just
+#: the button. Reusing the sibling's icon is guaranteed to be in scope, in every build.
+#: `external_url` because the page is not a Next route.
+_ENTRY_TEMPLATE: Final = (
+    '{{key:"mysubs",page:"mysubs",label:"MySubs",{icon},'
+    'external_url:"{path}/"}},'
 )
 
-#: The insertion point: the `children:[` of the `experimental` item.
-#:
-#: `[^}]*?` does not work — between the key and `children` sits
-#: `icon:(0,a.jsx)($.FlaskConical,{...e0})`, which has braces, and the negated class stopped
-#: there. `.{0,400}?` crosses them and the bound stops a `children:[` from another item,
-#: further down the file, from being caught by mistake.
-_ANCHOR = re.compile(r'(\{key:"experimental".{0,400}?children:\[)', re.DOTALL)
+#: The insertion point: the `children:[` of the `experimental` item, with the item's own icon
+#: captured (group 2). Anything that does not look like `icon:(0,X.jsx)(Y.z,{...p})` is
+#: treated as an unrecognised build and NOT injected (fail safe: no button, working UI).
+#: `.{0,400}?` bounds the search so a `children:[` of another item is never caught.
+_ANCHOR = re.compile(
+    r'(\{key:"experimental"[^{}]{0,200}?'
+    r'(icon:\(0,[\w$]+\.jsx\)\([\w$]+\.[\w$]+,\{\.\.\.[\w$]+\}\)),'
+    r'children:\[)',
+    re.DOTALL,
+)
 
 #: The menu file, among the chunks. Identified by content, not by name: the name is a build
 #: hash.
@@ -123,7 +126,8 @@ def inject(source: str) -> Injection:
             f"the page is still at {UI_PATH}/",
         )
     end = match.end(1)
-    return Injection(ok=True, chunk=source[:end] + MENU_ENTRY + source[end:])
+    entry = _ENTRY_TEMPLATE.format(icon=match.group(2), path=UI_PATH)
+    return Injection(ok=True, chunk=source[:end] + entry + source[end:])
 
 
 def patched_chunk() -> Injection:
