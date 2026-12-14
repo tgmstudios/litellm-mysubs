@@ -72,8 +72,18 @@ def _router() -> Any:
         model_list=[
             _deployment("mysubs/codex/m", "openai/m", "openai-codex", None),
             _deployment("mysubs/codex/work/m", "openai/m", "openai-codex", "work"),
-            _deployment("mysubs/antigravity/gemini-2.5-pro", "gemini/gemini-2.5-pro", "google-antigravity", None),
-            _deployment("mysubs/antigravity/two/gemini-2.5-pro", "gemini/gemini-2.5-pro", "google-antigravity", "two"),
+            _deployment(
+                "mysubs/antigravity/gemini-2.5-pro",
+                "gemini/gemini-2.5-pro",
+                "google-antigravity",
+                None,
+            ),
+            _deployment(
+                "mysubs/antigravity/two/gemini-2.5-pro",
+                "gemini/gemini-2.5-pro",
+                "google-antigravity",
+                "two",
+            ),
             _deployment("mysubs/claudecode/c", "anthropic/c", "anthropic", None),
             _deployment("mysubs/claudecode/team/c", "anthropic/c", "anthropic", "team"),
         ]
@@ -117,7 +127,10 @@ class TestConcurrentSameProviderRequests:
         )
 
         got = _by_model(transport)
-        a, b = got["mysubs/antigravity/gemini-2.5-pro"], got["mysubs/antigravity/two/gemini-2.5-pro"]
+        a, b = (
+            got["mysubs/antigravity/gemini-2.5-pro"],
+            got["mysubs/antigravity/two/gemini-2.5-pro"],
+        )
         assert (a.headers["Authorization"], a.body["project"]) == ("Bearer g-A", "proj-A")
         assert (b.headers["Authorization"], b.body["project"]) == ("Bearer g-B", "proj-B")
 
@@ -217,7 +230,9 @@ class TestRefreshAfterA401IsPerAccount:
             async def __aexit__(self, *_: Any) -> None:
                 return None
 
-        async def fake_refresh(credential: Credential, *, client: Any, store: Any = None) -> Credential:
+        async def fake_refresh(
+            credential: Credential, *, client: Any, store: Any = None
+        ) -> Credential:
             renewed.append(credential.access_token)
             return credential.with_access_token("rotated-" + credential.access_token, FAR)
 

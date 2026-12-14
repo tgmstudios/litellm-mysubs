@@ -46,7 +46,10 @@ def test_delegate_kwargs_session_header() -> None:
     a = opencode_go.delegate_kwargs(kw, "tok")
     b = opencode_go.delegate_kwargs(kw, "tok")
     assert a["api_key"] == "tok"
-    assert a["extra_headers"][opencode_go.SESSION_HEADER] == b["extra_headers"][opencode_go.SESSION_HEADER]
+    assert (
+        a["extra_headers"][opencode_go.SESSION_HEADER]
+        == b["extra_headers"][opencode_go.SESSION_HEADER]
+    )
     assert a["extra_headers"]["User-Agent"].startswith("litellm-mysubs/")
     own = opencode_go.delegate_kwargs({**kw, "extra_headers": {"X-OpenCode-Session": "mine"}}, "t")
     assert own["extra_headers"]["X-OpenCode-Session"] == "mine"
@@ -89,7 +92,15 @@ def test_probe_ok_and_failures() -> None:
 
 
 def test_discovery_lists_chat_models_only() -> None:
-    body = {"data": [{"id": "kimi-k3"}, {"id": "qwen3-embedding-8b"}, {"id": "jev-1.14"}, {"id": "glm-5.4", "type": "chat"}, {"id": "other", "type": "decision"}]}
+    body = {
+        "data": [
+            {"id": "kimi-k3"},
+            {"id": "qwen3-embedding-8b"},
+            {"id": "jev-1.14"},
+            {"id": "glm-5.4", "type": "chat"},
+            {"id": "other", "type": "decision"},
+        ]
+    }
 
     async def run() -> list[discovery.DiscoveredModel]:
         async with _client(lambda r: httpx.Response(200, content=json.dumps(body))) as c:

@@ -203,7 +203,11 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "provider", help=f"one of: {', '.join(p for p in PROVIDER_IDS if p != 'opencode-go')} (or claude/chatgpt/gemini)"
+        "provider",
+        help=(
+            f"one of: {', '.join(p for p in PROVIDER_IDS if p != 'opencode-go')} "
+            "(or claude/chatgpt/gemini)"
+        ),
     )
     parser.add_argument("--url", help="remote proxy URL; without it, saves to the local store")
     parser.add_argument("--code", help="pairing code issued by the /mysubs page")

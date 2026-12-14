@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any, Final
 import litellm
 import litellm.main
 
+from . import opencode_go
 from .credentials.accounts import DEFAULT_ACCOUNT, valid_account_id
 from .credentials.store import ProviderId
 from .observability import (
@@ -49,7 +50,6 @@ from .observability import (
 from .turns import (
     StreamError,
 )
-from . import opencode_go
 from .wire import anthropic
 
 if TYPE_CHECKING:
@@ -135,7 +135,9 @@ def account_of_deployment(router: Any, model: str) -> str:
         if info.get(_PROVIDER_KEY) not in _PROVIDER_IDS.values():
             continue
         account = info.get("mysubs_account_id")
-        return account if isinstance(account, str) and valid_account_id(account) else DEFAULT_ACCOUNT
+        return (
+            account if isinstance(account, str) and valid_account_id(account) else DEFAULT_ACCOUNT
+        )
     return DEFAULT_ACCOUNT
 
 

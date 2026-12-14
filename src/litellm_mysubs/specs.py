@@ -253,7 +253,9 @@ async def _codex_spec(
     # not read `max_tokens`/`max_output_tokens`/`max_completion_tokens` from the kwargs. The
     # original had to delete them because it passed the kwargs on; here they never reach
     # the wire.
-    token = await (_access_token("codex") if account == DEFAULT_ACCOUNT else _access_token("codex", account))
+    token = await (
+        _access_token("codex") if account == DEFAULT_ACCOUNT else _access_token("codex", account)
+    )
     # One identity per request, shared by the body's `client_metadata` and the headers,
     # as omp builds it once and hands it to both.
     session_id = codex.session_key(model, messages, extra.get("tools"), extra)
@@ -366,7 +368,9 @@ async def _antigravity_spec(
         tools=extra.get("tools"),
         extra=extra,
         thought_signatures=_scoped_signatures(account),
-        catalog=await _refresh_catalog(token, project_id, *(() if account == DEFAULT_ACCOUNT else (account,))),
+        catalog=await _refresh_catalog(
+            token, project_id, *(() if account == DEFAULT_ACCOUNT else (account,))
+        ),
         session=(session := _antigravity_session(model, messages, extra, account)),
     )
     headers = {

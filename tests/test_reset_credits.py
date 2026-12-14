@@ -28,7 +28,11 @@ USAGE = {
 GOOD = {
     "available_count": 3,
     "credits": [
-        {"status": "available", "reset_type": "codex_rate_limits", "expires_at": "2026-10-01T00:00:00Z"},
+        {
+            "status": "available",
+            "reset_type": "codex_rate_limits",
+            "expires_at": "2026-10-01T00:00:00Z",
+        },
         {"status": "available", "reset_type": "codex_rate_limits", "expires_at": None},
         {"status": "used", "reset_type": "codex_rate_limits", "expires_at": "2026-10-02T00:00:00Z"},
         {"status": "available", "reset_type": "other", "expires_at": None},
@@ -113,8 +117,14 @@ def test_error_without_fallback_is_none_and_windows_kept():
 def test_endpoint_wins_over_usage_fallback():
     snap, _ = _run(
         {
-            "/backend-api/wham/usage": (200, {**USAGE, "rate_limit_reset_credits": {"available_count": 9}}),
-            "/backend-api/wham/rate-limit-reset-credits": (200, {"available_count": 0, "credits": []}),
+            "/backend-api/wham/usage": (
+                200,
+                {**USAGE, "rate_limit_reset_credits": {"available_count": 9}},
+            ),
+            "/backend-api/wham/rate-limit-reset-credits": (
+                200,
+                {"available_count": 0, "credits": []},
+            ),
         }
     )
     assert snap.reset_credits == ResetCredits(0, ())
@@ -133,7 +143,9 @@ def test_fallback_parse_only():
 
 def test_api_shape():
     assert _reset_credits(UsageSnapshot()) is None
-    out = _reset_credits(SimpleNamespace(reset_credits=ResetCredits(3, (("codex", 1790812800.0), ("codex", None)))))
+    out = _reset_credits(
+        SimpleNamespace(reset_credits=ResetCredits(3, (("codex", 1790812800.0), ("codex", None))))
+    )
     assert out == {
         "available_count": 3,
         "credits": [
@@ -157,7 +169,9 @@ def test_dashboard_renders_and_marks_for_local_countdown():
     none = app._usage(SimpleNamespace(usage=UsageSnapshot(windows=usage.windows, taken_at=now)))
     assert "banked" not in none
     one = app._usage(
-        SimpleNamespace(usage=UsageSnapshot(windows=usage.windows, taken_at=now, reset_credits=ResetCredits(1)))
+        SimpleNamespace(
+            usage=UsageSnapshot(windows=usage.windows, taken_at=now, reset_credits=ResetCredits(1))
+        )
     )
     assert "1 banked reset" in one and "resets " in one
     assert "72 * 3600" in app._shell("")
@@ -226,7 +240,12 @@ def test_claude_probe_banked_friendly_with_real_headers():
 
 @pytest.mark.parametrize(
     "resp",
-    [(500, {}), (200, {"cedar_ember": {"eligible": False}}), (200, "junk"), httpx.ConnectError("x")],
+    [
+        (500, {}),
+        (200, {"cedar_ember": {"eligible": False}}),
+        (200, "junk"),
+        httpx.ConnectError("x"),
+    ],
 )
 def test_claude_failure_or_ineligible_keeps_windows_reset_credits_none(resp):
     snap, _ = _run_claude(resp)

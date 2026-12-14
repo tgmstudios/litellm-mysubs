@@ -54,7 +54,7 @@ import httpx
 from . import oauth
 from .file_store import DEFAULT_PATH
 from .lock import LockBusyError, async_file_lock
-from .store import OAUTH_REFRESH_SKEW_S, PROVIDER_IDS, Credential, CredentialStore, ProviderId
+from .store import OAUTH_REFRESH_SKEW_S, PROVIDER_IDS, Credential, CredentialStore
 
 __all__ = [
     "DEFAULT_INTERVAL_S",
@@ -135,7 +135,7 @@ _RECENT_MINTS: dict[str, tuple[str, float]] = {}
 _SERVED: dict[str, str] = {}
 
 
-def lock_target(store: Any, provider: ProviderId) -> Path:
+def lock_target(store: Any, provider: str) -> Path:
     """The lock target: one per provider, next to the credentials file.
 
     Per provider and not global because the three subscriptions renew at independent
@@ -160,7 +160,7 @@ def _fresh_at(credential: Credential, now: float, skew_s: float) -> bool:
 
 
 def _update_if_matches(
-    store: Any, provider: ProviderId, expected: Credential, credential: Credential
+    store: Any, provider: str, expected: Credential, credential: Credential
 ) -> bool:
     """The store's own compare-and-set when it has one; re-read and compare otherwise."""
     method = getattr(store, "update_if_matches", None)
@@ -173,7 +173,7 @@ def _update_if_matches(
     return True
 
 
-def _delete_if_matches(store: Any, provider: ProviderId, expected: Credential) -> bool:
+def _delete_if_matches(store: Any, provider: str, expected: Credential) -> bool:
     method = getattr(store, "delete_if_matches", None)
     if method is not None:
         return bool(method(provider, expected))
@@ -187,7 +187,7 @@ def _delete_if_matches(store: Any, provider: ProviderId, expected: Credential) -
 # omp: auth/refresh.ts :: OAuthRefresher.refreshStored
 async def _refresh_stored(
     store: Any,
-    provider: ProviderId,
+    provider: str,
     *,
     observed: Credential | None,
     force: bool,
@@ -280,7 +280,7 @@ def _factory(client_factory: ClientFactory | None) -> ClientFactory:
 
 
 async def fresh(
-    store: Any, provider: ProviderId, *, client_factory: ClientFactory | None = None
+    store: Any, provider: str, *, client_factory: ClientFactory | None = None
 ) -> Credential | None:
     """The credential for a request, renewed first when it is within a minute of expiry.
 
@@ -303,7 +303,7 @@ async def fresh(
 
 async def _renewed_or(
     store: Any,
-    provider: ProviderId,
+    provider: str,
     credential: Credential,
     client_factory: ClientFactory | None,
 ) -> Credential:
@@ -338,7 +338,7 @@ async def _renewed_or(
 # omp: auth/refresh.ts :: OAuthRefresher.refresh
 # omp: auth/refresh.ts :: OAuthRefresher.recentMint
 async def recover(
-    store: Any, provider: ProviderId, *, client_factory: ClientFactory | None = None
+    store: Any, provider: str, *, client_factory: ClientFactory | None = None
 ) -> Credential | None:
     """The credential to retry with after the upstream answered 401.
 
@@ -399,7 +399,7 @@ def _recent_mint(target: str, current: Credential, now: float) -> bool:
 
 # omp: auth/refresh.ts :: OAuthRefresher.refreshById
 async def force_refresh(
-    store: Any, provider: ProviderId, *, client_factory: ClientFactory | None = None
+    store: Any, provider: str, *, client_factory: ClientFactory | None = None
 ) -> Credential:
     """Mints a new token now, whatever the clock says — the UI's renew button.
 

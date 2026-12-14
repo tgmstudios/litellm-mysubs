@@ -27,7 +27,11 @@ def test_each_window_reset_rendered_when_present():
 def test_past_and_unknown_resets():
     now = time.time()
     usage = UsageSnapshot(
-        windows=(Window("5h", 1.0, now - 600), Window("weekly", 2.0), Window("monthly", 3.0, now + 9e4)),
+        windows=(
+            Window("5h", 1.0, now - 600),
+            Window("weekly", 2.0),
+            Window("monthly", 3.0, now + 9e4),
+        ),
         taken_at=now,
     )
     html = app._usage(SimpleNamespace(usage=usage))
@@ -70,7 +74,7 @@ def test_go_key_form_submission_all_accounts(tmp_path):
     (acct,) = service.accounts.list("opencode-go")
     for slot, key in (("opencode-go", "sk-default"), (f"opencode-go@{acct.id}", "sk-work")):
         page = client.get("/mysubs/").text
-        m = re.search(r'action="([^"]*/key/%s)"' % re.escape(slot), page)
+        m = re.search(rf'action="([^"]*/key/{re.escape(slot)})"', page)
         assert m, slot
         r = client.post(m.group(1), data={"key": f"  {key}  "}, follow_redirects=False)
         assert r.status_code == 303 and key not in r.headers["location"]

@@ -7,7 +7,7 @@ GET /api/oauth/usage?cedar_ember=1&skip_spend=1 -> {"cedar_ember": {"eligible": 
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import httpx
@@ -26,7 +26,7 @@ def _parse_ts(value: Any) -> datetime | None:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
 def _kind(clears: Any) -> str:
@@ -36,9 +36,9 @@ def _kind(clears: Any) -> str:
     return "+".join(names) if names else "unknown"
 
 
-def parse(payload: Any, now: datetime | None = None) -> dict | None:
+def parse(payload: Any, now: datetime | None = None) -> dict[str, Any] | None:
     """None = unknown/ineligible/malformed; {available_count: 0, ...} = known none."""
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     if not isinstance(payload, dict):
         return None
     ce = payload.get("cedar_ember")
@@ -47,9 +47,11 @@ def parse(payload: Any, now: datetime | None = None) -> dict | None:
     grants = ce.get("grants")
     if not isinstance(grants, list):
         return None
-    credits: list[dict] = []
+    credits: list[dict[str, Any]] = []
     for g in grants[:MAX_GRANTS]:
-        if not isinstance(g, dict) or g.get("paused") is not False and g.get("paused") is not None:
+        if not isinstance(g, dict) or (
+            g.get("paused") is not False and g.get("paused") is not None
+        ):
             continue
         n = g.get("resets_left")
         if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
@@ -65,7 +67,7 @@ def parse(payload: Any, now: datetime | None = None) -> dict | None:
     return {"available_count": len(credits), "credits": credits}
 
 
-async def probe(client: httpx.AsyncClient, headers: dict[str, str]) -> dict | None:
+async def probe(client: httpx.AsyncClient, headers: dict[str, str]) -> dict[str, Any] | None:
     try:
         resp = await client.get(CLAUDE_RESETS_URL, headers=headers, timeout=TIMEOUT_S)
         if resp.status_code != 200:

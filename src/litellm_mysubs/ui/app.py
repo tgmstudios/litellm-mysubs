@@ -20,9 +20,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 
 from ..credentials.store import PROVIDER_IDS, ProviderId
 from .auth import admin_dependency
-from .usage_api import UsageApi, authorize
 from .service import PROVIDER_LABELS, MySubsService, ProviderCard
 from .throttle import Throttle, client_origin, retry_after
+from .usage_api import UsageApi, authorize
 
 #: `guard` sentinel: tells "I passed nothing" apart from "I passed `None` on purpose".
 _UNSET: Any = object()
@@ -508,14 +508,16 @@ def _page(
     cards: list[ProviderCard],
     service: MySubsService,
     *,
-    pairing: tuple[ProviderId, str, str] | None = None,
+    pairing: tuple[str, str, str] | None = None,
 ) -> str:
     banner = "" if pairing is None else _pairing_panel(*pairing)
     body = "\n".join(_card(card, service) for card in cards)
-    return _shell(banner + body + '\n<section class="card"><h2>Add account</h2>' + _add_forms() + "</section>")
+    return _shell(
+        banner + body + '\n<section class="card"><h2>Add account</h2>' + _add_forms() + "</section>"
+    )
 
 
-def _pairing_panel(provider: ProviderId, code: str, base_url: str) -> str:
+def _pairing_panel(provider: str, code: str, base_url: str) -> str:
     """The command to run, with the code and this proxy's URL already inside.
 
     Assembled here and not left to the user because every piece they have to put together
@@ -527,7 +529,7 @@ def _pairing_panel(provider: ProviderId, code: str, base_url: str) -> str:
     # carries the name the card shows. Swapping them would force the user to connect two
     # names to the same card.
     return _PAIRING.format(
-        command=html.escape(command), provider=html.escape(PROVIDER_LABELS[provider])
+        command=html.escape(command), provider=html.escape(PROVIDER_LABELS.get(provider, provider))
     )
 
 
@@ -545,7 +547,7 @@ def _time_tag(epoch: float, kind: str) -> str:
     import datetime as _dt
 
     try:
-        text = _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        text = _dt.datetime.fromtimestamp(epoch, _dt.UTC).strftime("%Y-%m-%d %H:%M UTC")
     except (OverflowError, OSError, ValueError):
         return ""
     return (
@@ -736,7 +738,8 @@ def _add_forms() -> str:
 
 
 _ADD = """<form class="paste add-account" method="post" action="{base}/accounts/{provider}">
-  <input name="label" maxlength="60" placeholder="Account name, e.g. Work" aria-label="Account name">
+  <input name="label" maxlength="60" placeholder="Account name, e.g. Work"
+         aria-label="Account name">
   <button>Add account · {label}</button>
 </form>"""
 

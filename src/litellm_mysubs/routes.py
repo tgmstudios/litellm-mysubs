@@ -24,6 +24,7 @@ from typing import Any, Final, NoReturn, Protocol, TypeVar, cast
 
 from litellm.types.utils import ModelResponse, ModelResponseStream
 
+from . import specs as specs_module
 from .credentials.accounts import DEFAULT_ACCOUNT
 from .credentials.store import ProviderId
 from .observability import (
@@ -37,7 +38,6 @@ from .observability import (
     _translate_errors,
 )
 from .observability import _wrap_stream as _wrap_stream
-from . import specs as specs_module
 from .specs import _antigravity_spec, _codex_spec, _transport
 from .transport.client import RequestSpec
 from .turns import (
@@ -686,7 +686,9 @@ async def dispatch(
                     model,
                     kwargs,
                 )
-            return await _logged(_antigravity_turn(model, messages, kwargs, *_acct(account)), kwargs)
+            return await _logged(
+                _antigravity_turn(model, messages, kwargs, *_acct(account)), kwargs
+            )
 
         # After Gemini: `codex.is_codex_model` matches any name containing "gpt-", and a
         # hypothetical "gemini-gpt" belongs to Google.

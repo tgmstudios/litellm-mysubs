@@ -45,7 +45,9 @@ class EnvCredentialStore(CredentialStore):
     def __init__(self, environ: Mapping[str, str] | None = None) -> None:
         self._environ: Mapping[str, str] = os.environ if environ is None else environ
 
-    def get(self, provider: ProviderId) -> Credential | None:
+    def get(self, provider: str) -> Credential | None:
+        if provider not in ENV_NAMES:
+            return None  # an extra account's slot key: the environment holds the default only
         access_name, refresh_name, project_name = ENV_NAMES[provider]
         access = self._environ.get(access_name, "")
         if not access:
@@ -57,13 +59,13 @@ class EnvCredentialStore(CredentialStore):
             project_id=self._environ.get(project_name, "") if project_name else "",
         )
 
-    def set(self, provider: ProviderId, credential: Credential) -> None:
+    def set(self, provider: str, credential: Credential) -> None:
         raise ReadOnlyStoreError(
             "EnvCredentialStore is read-only: writing to os.environ does not persist "
             "anything and the value is lost on the next start. Use FileCredentialStore."
         )
 
-    def delete(self, provider: ProviderId) -> None:
+    def delete(self, provider: str) -> None:
         raise ReadOnlyStoreError("EnvCredentialStore is read-only.")
 
     def reload(self) -> bool:

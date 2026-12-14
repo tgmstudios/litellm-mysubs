@@ -1,11 +1,11 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 
 from litellm_mysubs.catalog.claude_resets import CLAUDE_RESETS_URL, parse, probe
 
-NOW = datetime(2026, 9, 19, tzinfo=timezone.utc)
+NOW = datetime(2026, 9, 19, tzinfo=UTC)
 
 
 def g(**kw):
@@ -22,7 +22,10 @@ def p(*grants, eligible=True):
 def test_basic_and_combined_once():
     r = parse(p(g(), g(clears=["five_hour", "seven_day"])), NOW)
     assert r["available_count"] == 2
-    assert r["credits"][1] == {"kind": "five_hour+seven_day", "expires_at": "2026-10-01T00:00:00+00:00"}
+    assert r["credits"][1] == {
+        "kind": "five_hour+seven_day",
+        "expires_at": "2026-10-01T00:00:00+00:00",
+    }
 
 
 def test_unknown_vs_none():
@@ -32,8 +35,17 @@ def test_unknown_vs_none():
 
 
 def test_filtered():
-    r = parse(p(g(paused=True), g(ends_at="2026-09-01T00:00:00Z"), g(starts_at="2026-10-01T00:00:00Z"),
-                g(resets_left=0), g(resets_left="2"), "x"), NOW)
+    r = parse(
+        p(
+            g(paused=True),
+            g(ends_at="2026-09-01T00:00:00Z"),
+            g(starts_at="2026-10-01T00:00:00Z"),
+            g(resets_left=0),
+            g(resets_left="2"),
+            "x",
+        ),
+        NOW,
+    )
     assert r["available_count"] == 0
 
 

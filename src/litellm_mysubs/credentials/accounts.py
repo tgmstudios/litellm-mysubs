@@ -66,10 +66,10 @@ def split_slot(key: str) -> tuple[ProviderId, str]:
     if provider not in PROVIDER_IDS:
         raise InvalidAccountError(f"unknown provider: {provider!r}")
     if not sep:
-        return provider, DEFAULT_ACCOUNT  # type: ignore[return-value]
+        return provider, DEFAULT_ACCOUNT
     if not valid_account_id(account):
         raise InvalidAccountError(f"invalid account id: {account!r}")
-    return provider, account  # type: ignore[return-value]
+    return provider, account
 
 
 def is_slot_key(key: str) -> bool:
@@ -207,7 +207,7 @@ class AccountRegistry:
             ident = new_account_id(label, taken=set(entries))
             entries[ident] = clean_label(label, ident)
             self._write(data)
-        return Account(provider=provider, id=ident, label=entries[ident])  # type: ignore[arg-type]
+        return Account(provider=provider, id=ident, label=entries[ident])
 
     def remove(self, provider: str, account: str) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

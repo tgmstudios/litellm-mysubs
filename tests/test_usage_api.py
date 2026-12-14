@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -25,7 +25,7 @@ SECRET_REFRESH = "SECRET-REFRESH-TOKEN"
 
 
 class FakeRouter:
-    model_list: list[Any] = []
+    model_list: ClassVar[list[Any]] = []
 
     def set_model_list(self, m: Any) -> None:
         self.model_list = m
@@ -145,7 +145,7 @@ class TestAuthBoundaries:
 
 class TestPayload:
     def test_schema_and_per_account_isolation(self, env: Any) -> None:
-        client, service, _, work = env
+        client, _service, _, work = env
         body = _get(client).json()
         assert body["schema_version"] == 1
         assert body["generated_at"].endswith("Z")
@@ -226,7 +226,7 @@ class TestCacheAndCoalescing:
     async def test_concurrent_reads_coalesce_into_one_refresh(self, env: Any) -> None:
         import httpx
 
-        client, service, calls, _ = env
+        client, _service, calls, _ = env
         app = client.app
         transport = httpx.ASGITransport(app=app)  # type: ignore[arg-type]
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as ac:

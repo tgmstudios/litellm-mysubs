@@ -35,7 +35,7 @@ SECRET_PREFIX: Final = "litellm-mysubs"
 SECRET_DESCRIPTION: Final = "Subscription OAuth credential, managed by litellm-mysubs"
 
 
-def secret_name(provider: ProviderId) -> str:
+def secret_name(provider: str) -> str:
     return f"{SECRET_PREFIX}-{provider}"
 
 
@@ -74,7 +74,7 @@ class SecretManagerCredentialStore(CredentialStore):
     def __init__(self, *, client: Any | None = None) -> None:
         #: Injectable for tests; `None` means "ask LiteLLM when you need it".
         self._client = client
-        self._cache: dict[ProviderId, Credential] = {}
+        self._cache: dict[str, Credential] = {}
         self._loaded = False
         self._lock = threading.Lock()
 
@@ -100,7 +100,7 @@ class SecretManagerCredentialStore(CredentialStore):
         """
         client = self._require_client()
         with self._lock:
-            fresh: dict[ProviderId, Credential] = {}
+            fresh: dict[str, Credential] = {}
             for provider in PROVIDER_IDS:
                 raw = self._read_one(client, provider)
                 if raw is None:
@@ -131,18 +131,18 @@ class SecretManagerCredentialStore(CredentialStore):
             return None
         return parsed if isinstance(parsed, dict) else None
 
-    def _cached_payload(self, provider: ProviderId) -> dict[str, Any] | None:
+    def _cached_payload(self, provider: str) -> dict[str, Any] | None:
         existing = self._cache.get(provider)
         return None if existing is None else dict(to_payload(existing))
 
-    def get(self, provider: ProviderId) -> Credential | None:
+    def get(self, provider: str) -> Credential | None:
         if not self._loaded:
             self.reload()
         return self._cache.get(provider)
 
     # -- writing ---------------------------------------------------------------
 
-    def set(self, provider: ProviderId, credential: Credential) -> None:
+    def set(self, provider: str, credential: Credential) -> None:
         """Writes to the vault.
 
         LiteLLM's interface only has an asynchronous write — `sync_write_secret` does not
@@ -162,7 +162,7 @@ class SecretManagerCredentialStore(CredentialStore):
         with self._lock:
             self._cache[provider] = credential
 
-    def delete(self, provider: ProviderId) -> None:
+    def delete(self, provider: str) -> None:
         client = self._require_client()
         _run(client.async_delete_secret(secret_name=secret_name(provider)))
         with self._lock:

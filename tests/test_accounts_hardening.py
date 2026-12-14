@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import litellm
+import openai
 import pytest
 
 from litellm_mysubs import plugin, specs
@@ -128,7 +129,7 @@ def test_the_error_banner_survives_hostile_labels(tmp_path: Path) -> None:
 
 class TestNativeRoutesAreLeftAlone:
     async def test_an_unmarked_name_with_its_own_api_base_never_reaches_our_transport(
-        self, store: Any
+        self, store: Any  # noqa: F811 - pytest fixture imported above
     ) -> None:
         transport = FakeTransport(codex_events(text="ok"))
         plugin.configure(store=store, transport=transport)
@@ -146,7 +147,7 @@ class TestNativeRoutesAreLeftAlone:
             ]
         )
         plugin.install()
-        with pytest.raises(Exception):  # the connection to the unreachable base fails
+        with pytest.raises(openai.APIError):  # the connection to the unreachable base fails
             await router.acompletion(
                 model="mysubs/codex/native", messages=[{"role": "user", "content": "x"}]
             )
