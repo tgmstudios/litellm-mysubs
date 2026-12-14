@@ -406,6 +406,13 @@ class _LoggedResponsesStream(BaseResponsesAPIStreamingIterator):
         self._completed_response_logged = False
         self._completed_response_cache_hit: bool | None = None
         self._persist_completed_response_before_logging = True
+        # Added to the base in LiteLLM 1.113.4: inherited readers consult them to tell a
+        # failed or abandoned turn from a finished one (the mirror test lists them).
+        self._created_response: Any = None
+        self._ended_in_a_failed_response = False
+        self._output_started = False
+        self._reading_on_after_consumer_left = False
+        self._success_handed_to_logging = False
         # Annotated assignments in the base constructor, which an earlier version missed
         # because the test derived its list by regexing `self.<name> =` out of the base
         # source and that pattern cannot match `self.<name>: T = ...`. Two of them bite

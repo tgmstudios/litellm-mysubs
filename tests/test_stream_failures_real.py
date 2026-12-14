@@ -166,7 +166,8 @@ def frames(body: str) -> list[dict[str, Any]]:
 def error_of(response: httpx.Response, *, stream: bool) -> tuple[int | None, str]:
     """``(status, message)`` of the failure the client reads, streamed or not.
 
-    A stream that already answered 200 carries the status in LiteLLM's own error frame.
+    A stream that already answered 200 carries the status in LiteLLM's own error frame
+    (on versions that still write one).
     On ``/v1/responses`` LiteLLM 1.103 no longer appends one after omp's
     ``response.failed``, which carries the message alone: the status is ``None`` there.
     """
@@ -182,12 +183,20 @@ def error_of(response: httpx.Response, *, stream: bool) -> tuple[int | None, str
     for payload in payloads:
         if payload.get("type") == "response.failed":
             return None, str(payload["response"]["error"]["message"])
+    # omp's own `error` event on /v1/messages. LiteLLM 1.113.4 writes its error frame in this
+    # shape too, without the status the older bare `data: {"error": {"code": ...}}` carried.
+    for payload in payloads:
+        error = payload.get("error")
+        if payload.get("type") == "error" and isinstance(error, dict):
+            return None, str(error.get("message"))
     raise AssertionError(f"no error frame in {response.text!r}")
 
 
 def assert_status(status: int | None, expected: int, *, route: str, stream: bool) -> None:
     if status is None:
-        assert (route, stream) == ("responses", True), "only omp's response.failed has none"
+        assert (route, stream) in {("responses", True), ("messages", True)}, (
+            "only omp's streamed failure events can lack a status"
+        )
         return
     assert status == expected
 
