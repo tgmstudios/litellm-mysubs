@@ -7,15 +7,21 @@ client, and the day there is a CLI it calls these functions without going throug
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+import os
+import tempfile
 import time
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
 
 from ..catalog.deployments import account_prefix, to_deployments
-from ..catalog.discovery import DiscoveredModel, discover
+from ..catalog.discovery import DiscoveredModel, discover, verify_opencode_go_model
 from ..catalog.selection import SelectionStore
 from ..catalog.usage import (
     QUOTA_SUMMARY_PATH,
@@ -171,6 +177,14 @@ class MySubsService:
     #: provider (the provider registers a single redirect URI), so a second account's
     #: login replaces the first's listener; the code that arrives belongs to its owner.
     local_owner: dict[str, str] = field(default_factory=dict)
+    #: Stored verification verdicts (``slot -> wire -> {served, note, at}``), next to
+    #: ``models.json``. Discovery never probes Go (paid), so this is what keeps a result
+    #: the user paid for across rediscovery and restarts.
+    verification_path: Path = field(
+        default_factory=lambda: Path.home() / ".litellm" / "mysubs" / "verification.json"
+    )
+
+    _verify_locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict, repr=False)
 
     # -- accounts --------------------------------------------------------------
 
@@ -366,8 +380,7 @@ class MySubsService:
         waiting = self.pending.get(provider)
         if waiting is None:
             raise LookupError(
-                f"no connection in progress for {self.describe(provider)}: "
-                "press Connect first"
+                f"no connection in progress for {self.describe(provider)}: press Connect first"
             )
         async with self.client_factory() as client:
             credential = await oauth.complete(
@@ -569,8 +582,127 @@ class MySubsService:
         wires = self._selected_wires(provider)
         async with self.client_factory() as client:
             found = await discover(credential, client=client, probe=wires or True)
+        found = self._overlay_verification(provider, found)
         self.discovered[provider] = found
         return found
+
+    # -- explicit, user-triggered verification (OpenCode Go) ---------------------
+
+    def _verification(self) -> dict[str, dict[str, dict[str, Any]]]:
+        try:
+            data = json.loads(self.verification_path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _overlay_verification(
+        self, slot: str, found: list[DiscoveredModel]
+    ) -> list[DiscoveredModel]:
+        """Re-applies stored verdicts on a fresh discovery (which never spends quota)."""
+        saved = self._verification().get(slot) or {}
+        fingerprint = self._fingerprint(slot)
+        out: list[DiscoveredModel] = []
+        for model in found:
+            entry = saved.get(model.wire_name)
+            if (
+                isinstance(entry, dict)
+                and not model.verified
+                and fingerprint is not None
+                and entry.get("fp") == fingerprint
+            ):
+                model = replace(
+                    model,
+                    verified=entry.get("served") is True,
+                    refused=entry.get("served") is False,
+                    note=str(entry.get("note") or model.note),
+                )
+            out.append(model)
+        return out
+
+    def _fingerprint(self, slot: str) -> str | None:
+        """Salted one-way digest of the slot's current key: a verdict belongs to the key
+        that was paid for, so a changed/removed key invalidates it. Not reversible."""
+        credential = self.store.get(slot)
+        if credential is None:
+            return None
+        raw = f"mysubs-verify\0{slot}\0{credential.access_token}".encode()
+        return hashlib.sha256(raw).hexdigest()[:24]
+
+    def _forget_verification(self, slot: str) -> None:
+        data = self._verification()
+        if data.pop(slot, None) is not None:
+            self._write_verification(data)
+
+    def _persist_verification(
+        self, slot: str, wire: str, served: bool | None, note: str, fingerprint: str
+    ) -> None:
+        data = self._verification()
+        data.setdefault(slot, {})[wire] = {
+            "served": served,
+            "note": note,
+            "at": time.time(),
+            "fp": fingerprint,
+        }
+        self._write_verification(data)
+
+    def _write_verification(self, data: dict[str, Any]) -> None:
+        path = self.verification_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".verification-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=1)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    async def verify_model(self, slot: str, wire_name: str) -> DiscoveredModel:
+        """Verifies ONE model on ONE account with one minimal real request (paid).
+
+        Only called on an explicit user action; nothing else in the service calls it.
+        Uses that slot's own key. ``LookupError`` if the slot is unknown/not connected,
+        not OpenCode Go, or the model was not discovered for it. An inconclusive reply
+        (key rejected, rate limit, network) leaves ``verified=False`` with the reason and
+        is persisted as such; a definitive 200 / not-served is persisted as the verdict.
+        """
+        slot = self.resolve(slot)
+        provider, _ = split_slot(slot)
+        if provider != "opencode-go":
+            raise LookupError("explicit verification is only available for OpenCode Go")
+        credential = self._require(slot)
+        found = self.discovered.get(slot) or []
+        index = next((i for i, m in enumerate(found) if m.wire_name == wire_name), None)
+        if index is None:
+            raise LookupError(
+                f"{wire_name} was not returned by discovery for {self.describe(slot)}"
+            )
+        fingerprint = self._fingerprint(slot)
+        lock = self._verify_locks.setdefault((slot, wire_name), asyncio.Lock())
+        async with lock:
+            async with self.client_factory() as client:
+                result = await verify_opencode_go_model(
+                    credential, wire_name, client=client, session=f"mysubs-verify-{slot}"[:64]
+                )
+            # The slot may have been reconnected, re-keyed, removed or rediscovered while
+            # the request was in flight: re-read state, and drop a verdict for another key.
+            current = self.discovered.get(slot) or []
+            now = next((i for i, m in enumerate(current) if m.wire_name == wire_name), None)
+            if fingerprint is None or self._fingerprint(slot) != fingerprint or now is None:
+                raise LookupError(
+                    f"{self.describe(slot)} changed during verification; result discarded"
+                )
+            self._persist_verification(slot, wire_name, result.served, result.note, fingerprint)
+            updated = replace(
+                current[now],
+                verified=result.served is True,
+                refused=result.served is False,
+                note=result.note,
+            )
+            self.discovered[slot] = [*current[:now], updated, *current[now + 1 :]]
+            return updated
 
     def _selected_wires(self, provider: str) -> frozenset[str]:
         """Wire names of what is stored for ``provider``: ``gemini/gemini-3-flash`` ->
@@ -660,6 +792,7 @@ class MySubsService:
         it expires.
         """
         self.store.delete(provider)
+        self._forget_verification(provider)
         self.discovered.pop(provider, None)
         self.selected.pop(provider, None)
         self.usage.pop(provider, None)

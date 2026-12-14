@@ -314,10 +314,7 @@ async def discover(
             credential, CURATED_ANTHROPIC, _probe_anthropic, client, family="anthropic"
         )
         ceilings = await _anthropic_output_ceilings(credential, client=client)
-        return [
-            replace(model, max_output_tokens=ceilings.get(model.wire_name))
-            for model in probed
-        ]
+        return [replace(model, max_output_tokens=ceilings.get(model.wire_name)) for model in probed]
     return await _discover_codex(credential, client=client)
 
 
@@ -370,6 +367,76 @@ async def _discover_opencode_go(
             )
         )
     return found
+
+
+def _is_chat_completion(response: httpx.Response) -> bool:
+    """A 200 only counts when the body is a chat completion, not an error envelope."""
+    try:
+        data = response.json()
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or data.get("error"):
+        return False
+    choices = data.get("choices")
+    return isinstance(choices, list) and bool(choices) and isinstance(choices[0], dict)
+
+
+async def verify_opencode_go_model(
+    credential: Credential, wire: str, *, client: httpx.AsyncClient, session: str
+) -> _Probe:
+    """One minimal real chat turn (``max_tokens=1``) for ONE model with ONE account's key.
+
+    Paid, so it only runs when the user asks for that account/model (never from discovery).
+    Sent with Go's identity (own User-Agent and the ``x-opencode-session`` header).
+    ``served=None`` means "could not tell" (key rejected, rate limit, transport, 5xx, an
+    ambiguous 400): never reported as a verdict about the model.
+    """
+    from ..opencode_go import BASE_URL, headers
+
+    body = {
+        "model": wire,
+        "messages": [{"role": "user", "content": "."}],
+        "max_tokens": 1,
+        "stream": False,
+    }
+    request_headers = {
+        "Authorization": f"Bearer {credential.access_token}",
+        "Content-Type": "application/json",
+        **headers(session),
+    }
+    try:
+        response = await client.post(
+            f"{BASE_URL}/chat/completions", json=body, headers=request_headers
+        )
+        status, text = response.status_code, response.text[:4096]
+    except httpx.HTTPError as exc:
+        # Class name only: exception text can carry URLs/headers, never put it in a note.
+        return _Probe(
+            None,
+            f"could not verify: the request did not reach the upstream ({type(exc).__name__})",
+        )
+    if status == 200:
+        if not _is_chat_completion(response):
+            return _Probe(
+                None,
+                "could not verify: HTTP 200 without a valid chat completion; not treated as served",
+            )
+        return _Probe(True, "verified by a real request on this account")
+    if status in (401, 403):
+        return _Probe(None, f"could not verify: this account's key was rejected (HTTP {status})")
+    if status == 404 or (
+        status == 400
+        and "model" in text.lower()
+        and any(
+            word in text.lower() for word in ("not found", "not supported", "unknown", "invalid")
+        )
+    ):
+        return _Probe(False, f"this account does not serve this model (HTTP {status})")
+    return _Probe(
+        None,
+        f"could not verify: upstream responded HTTP {status}, which does not distinguish a "
+        "missing model from a temporary refusal",
+    )
 
 
 # -- OpenAI Codex: real catalog, curated list as the fallback ------------------

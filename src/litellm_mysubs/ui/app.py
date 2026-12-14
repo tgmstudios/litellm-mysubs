@@ -11,6 +11,7 @@ import contextlib
 import html
 import json
 import os
+import re
 import time
 import urllib.parse
 from typing import Any
@@ -230,6 +231,38 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
         except Exception as error:
             return _back(f"{target}: {error}", provider=target)
         return _to_card(target)
+
+    verifying: set[tuple[str, str]] = set()
+
+    @guarded.post("/verify/{provider}")
+    async def verify(
+        provider: str,
+        wire: str = Form(""),
+        confirm: str = Form(""),
+    ) -> RedirectResponse:
+        """Explicit, confirmed verification of ONE OpenCode Go model: one billable request.
+
+        Never reached by discovery or page load. Needs ``confirm=billable``; a second
+        submit of the same slot/model while one is in flight is refused, not queued.
+        """
+        target = _slot(provider)
+        if confirm != "billable":
+            return _back(
+                f"{target}: verification not run — confirm that it sends 1 potentially "
+                "billable request",
+                provider=target,
+            )
+        key = (target, wire)
+        if key in verifying:
+            return _back(f"{target}: verification of {wire} already in progress", provider=target)
+        verifying.add(key)
+        try:
+            model = await service.verify_model(target, wire)
+        except Exception as error:
+            return _back(f"{target}: {error}", provider=target)
+        finally:
+            verifying.discard(key)
+        return _to_card(target, f"verified={urllib.parse.quote(model.wire_name)}")
 
     @guarded.post("/apply/{provider}")
     async def apply(provider: str, chosen: list[str] = _CHOSEN) -> RedirectResponse:
@@ -479,6 +512,7 @@ def _back(message: str, *, provider: str = "") -> RedirectResponse:
         return RedirectResponse(target, status_code=303)
     return RedirectResponse(f"{target}&card={provider}#{provider}", status_code=303)
 
+
 def mount(
     app: Any, service: MySubsService, *, path: str = MOUNT_PATH, guard: Any | None = _UNSET
 ) -> None:
@@ -529,9 +563,7 @@ def _pairing_panel(provider: str, code: str, base_url: str) -> str:
     # carries the name the card shows. Swapping them would force the user to connect two
     # names to the same card.
     label = next((v for k, v in PROVIDER_LABELS.items() if k == provider), provider)
-    return _PAIRING.format(
-        command=html.escape(command), provider=html.escape(label)
-    )
+    return _PAIRING.format(command=html.escape(command), provider=html.escape(label))
 
 
 def _epoch(value: Any) -> float | None:
@@ -691,12 +723,21 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
                     f"not served: {html.escape(model.note)}</span>"
                     if model.refused
                     else f'<span class="chip unk" title="{html.escape(model.note)}">'
-                    "unverified</span>"
+                    f"unverified: {html.escape(model.note)}</span>"
                 ),
+                verify=(_verify_cell(card.slot, model) if card.provider == "opencode-go" else ""),
             )
             for model in models
         )
         body = _APPLY.format(
+            verify_forms="".join(
+                f'<form id="{_vid(card.slot, m.wire_name)}" method="post" '
+                f'action="{MOUNT_PATH}/verify/{card.slot}">'
+                f'<input type="hidden" name="wire" value="{html.escape(m.wire_name)}"></form>'
+                for m in models
+            )
+            if card.provider == "opencode-go"
+            else "",
             provider=card.slot,
             detail=html.escape(detail),
             rows=rows,
@@ -712,6 +753,23 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
         body=body,
         logo=PROVIDER_LOGO.get(card.provider, ""),
         provider=card.slot,
+    )
+
+
+def _vid(slot: str, wire: str) -> str:
+    return "verify-" + re.sub(r"[^A-Za-z0-9_-]", "_", f"{slot}-{wire}")
+
+
+def _verify_cell(slot: str, model: Any) -> str:
+    """Per-model Verify/Recheck control. Not nested: it sits in the Apply table but binds
+    to its own standalone form (rendered after the Apply form) through ``form=``."""
+    fid = _vid(slot, model.wire_name)
+    done = model.verified or model.refused or "could not" in model.note
+    label = "Recheck" if done else "Verify"
+    return (
+        f'<td class="verify"><label class="muted"><input type="checkbox" name="confirm" '
+        f'value="billable" form="{fid}" required> send 1 potentially billable request'
+        f'</label> <button type="submit" form="{fid}">{label}</button></td>'
     )
 
 
@@ -758,9 +816,11 @@ _REMOVE = """
 """
 
 
-_BAR = """<div class="bar">
+_BAR = """<div class="bar {tone}">
   <div class="bar-head"><span>{label}</span><span class="pct">{pct}%</span></div>
-  <div class="track"><div class="fill {tone}" style="width:{pct}%"></div></div>
+  <div class="track" role="progressbar" aria-label="{label} used" aria-valuemin="0"
+       aria-valuemax="100" aria-valuenow="{pct}">
+    <div class="fill {tone}" style="width:{pct}%"></div></div>
   <div class="resets">{resets}</div>
 </div>"""
 
@@ -909,6 +969,7 @@ _APPLY = """
     <button formaction="{base}/discover/{provider}" formnovalidate>Rediscover</button>
   </div>
 </form>
+{verify_forms}
 {renew}
 {disconnect}
 """
@@ -916,7 +977,7 @@ _APPLY = """
 _ROW = """<tr>
   <td><label><input type="checkbox" name="chosen" value="{name}"{checked}>
     <span>{name}</span></label></td>
-  <td class="wire">{wire}</td><td class="mark">{mark}</td>
+  <td class="wire">{wire}</td><td class="mark">{mark}</td>{verify}
 </tr>"""
 
 #: Provider logos, served by **LiteLLM itself** at `/ui/assets/logos/`. Pointing there
@@ -961,7 +1022,9 @@ _SHELL = """<!doctype html>
  // end up with two pages side by side in different themes.
  (function () {{
    try {{
-     if (localStorage.getItem("theme") === "dark") {{
+     // A choice made with this page's own switch wins; otherwise follow LiteLLM.
+     var own = localStorage.getItem("mysubs-theme");
+     if (own === "dark" || (own !== "light" && localStorage.getItem("theme") === "dark")) {{
        document.documentElement.className = "dark";
      }}
    }} catch (e) {{ /* localStorage blocked: the light theme stays, like LiteLLM */ }}
@@ -1132,17 +1195,97 @@ _SHELL = """<!doctype html>
    user-select:all}}
  code{{background:var(--accent);border-radius:.25rem;padding:.1rem .3rem;
    font-family:ui-monospace,SFMono-Regular,monospace;font-size:.8rem}}
+
+ /* ---- Polished theme layer (typography, rhythm, meters, controls, a11y) ---- */
+ :root{{--shadow:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06)}}
+ html.dark{{--shadow:0 1px 2px rgba(0,0,0,.4);--hot:#ff7b72;--cool:#6ea8ff;--warm:#fbbf24;
+   --border:#444;--accent:#363636}}
+ html.dark ::placeholder{{color:#a8a8a8}}
+ html{{color-scheme:light}} html.dark{{color-scheme:dark}}
+ body{{font-size:15px;line-height:1.55;text-rendering:optimizeLegibility}}
+ .wrap{{max-width:820px}}
+ .topbar{{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}}
+ .theme-toggle{{padding:.35rem .7rem;font-size:.8rem;flex:none}}
+ h1{{font-size:1.65rem;line-height:1.2}}
+ .card{{box-shadow:var(--shadow);padding:1.4rem 1.6rem;margin-bottom:1.25rem}}
+ .card header{{padding-bottom:.8rem;border-bottom:1px solid var(--border);margin-bottom:1rem;
+   flex-wrap:wrap}}
+ .card header h2{{flex:1;min-width:0;overflow-wrap:anywhere}}
+ .logo{{width:1.5rem;height:1.5rem}}
+ h2{{font-size:1.05rem;letter-spacing:-.01em}}
+ .chip{{padding:.2rem .6rem;font-size:.72rem;letter-spacing:.01em}}
+ .chip.on::before,.chip.warn::before,.chip.off::before,.chip.unk::before{{content:"";
+   display:inline-block;width:.45rem;height:.45rem;border-radius:50%;background:currentColor;
+   margin-right:.35rem;vertical-align:.05em}}
+ .usage{{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:.85rem;
+   margin-bottom:.6rem}}
+ .bar{{min-width:0;padding:.75rem .85rem;border:1px solid var(--border);
+   border-radius:var(--radius);background:var(--background)}}
+ .bar.hot{{border-color:var(--hot)}} .bar.warm{{border-color:var(--warm)}}
+ .bar-head{{font-size:.8rem;margin-bottom:.45rem}}
+ .pct{{font-size:1.05rem}}
+ .track{{height:8px}}
+ .resets{{font-size:.75rem;margin-top:.45rem;line-height:1.4}}
+ .bar.hot .pct{{color:var(--hot)}}
+ .when.warn::before{{content:"\\26A0\\FE0E "}}
+ .stamp{{font-size:.75rem}}
+ button{{min-height:2.25rem;transition:background .15s,opacity .15s,border-color .15s}}
+ button.primary{{box-shadow:var(--shadow)}}
+ :focus-visible{{outline:2px solid var(--cool);outline-offset:2px}}
+ input[type=checkbox]{{width:1.05rem;height:1.05rem;accent-color:var(--primary)}}
+ .paste input{{min-height:2.25rem}}
+ td{{padding:.55rem .6rem .55rem 0;vertical-align:middle}}
+ tr:hover td{{background:color-mix(in srgb,var(--accent) 45%,transparent)}}
+ .wire{{overflow-wrap:anywhere}}
+ .actions{{flex-wrap:wrap}}
+ @media (max-width:640px){{
+   body{{padding:1rem .75rem}}
+   h1{{font-size:1.4rem}}
+   .card{{padding:1rem}}
+   .usage{{grid-template-columns:1fr}}
+   .paste input,.add-account input{{width:100%}}
+   .add-account{{display:grid;gap:.5rem;width:100%;margin:.4rem 0 .9rem}}
+   .add-account button{{width:100%}}
+   button{{min-height:2.75rem}}
+   .actions,.actions form{{width:100%}} .actions button{{flex:1}}
+   td.wire{{display:none}}
+   td.mark{{white-space:normal}}
+ }}
+ @media (prefers-reduced-motion:reduce){{
+   *,*::before,*::after{{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+ }}
+ @media (forced-colors:active){{.fill{{background:Highlight!important}}
+   .track{{border:1px solid CanvasText}}}}
 </style></head>
 <body><div class="wrap">
-<h1><svg class="mark" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+<div class="topbar"><h1><svg class="mark" viewBox="0 0 24 24" fill="none" stroke="currentColor"
   stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path
   d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1
   1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle
   cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>MySubs</h1>
+<button type="button" class="theme-toggle" id="theme-toggle" aria-pressed="false"
+  title="Switch between light and dark">Dark mode</button></div>
 <p class="lead">Connect your subscriptions and serve them as LiteLLM models.</p>
 <div id="error"></div>
 {body}
 </div>
+<script>
+ (function () {{
+   var b = document.getElementById("theme-toggle"), root = document.documentElement;
+   function sync() {{
+     var dark = root.classList.contains("dark");
+     b.setAttribute("aria-pressed", dark ? "true" : "false");
+     b.textContent = dark ? "Light mode" : "Dark mode";
+   }}
+   b.addEventListener("click", function () {{
+     var dark = !root.classList.contains("dark");
+     root.classList.toggle("dark", dark);
+     try {{ localStorage.setItem("mysubs-theme", dark ? "dark" : "light"); }} catch (e) {{}}
+     sync();
+   }});
+   sync();
+ }})();
+</script>
 <script>
  // Local time and live countdown for every <time data-epoch>; the server text is UTC.
  (function () {{
@@ -1252,7 +1395,7 @@ _SHELL = """<!doctype html>
  document.addEventListener("submit", function (ev) {{
    var f = ev.target;
    if (!f || f.tagName !== "FORM") return;
-   var b = f.querySelector("button");
+   var b = ev.submitter || f.querySelector("button");
    if (!b || b.dataset.busy) return;
    b.dataset.busy = "1";
    b.dataset.label = b.textContent;
