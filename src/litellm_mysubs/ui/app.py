@@ -13,6 +13,7 @@ import json
 import os
 import time
 import urllib.parse
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, Form, HTTPException, Request
@@ -528,8 +529,10 @@ def _pairing_panel(provider: str, code: str, base_url: str) -> str:
     # The internal id goes in the command, which is what the machine reads; the prose
     # carries the name the card shows. Swapping them would force the user to connect two
     # names to the same card.
+    labels: Mapping[str, str] = PROVIDER_LABELS
+    label = labels.get(provider, provider)
     return _PAIRING.format(
-        command=html.escape(command), provider=html.escape(PROVIDER_LABELS.get(provider, provider))
+        command=html.escape(command), provider=html.escape(label)
     )
 
 
