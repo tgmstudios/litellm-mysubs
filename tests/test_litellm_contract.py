@@ -36,9 +36,12 @@ class TestRouterSurface:
         assert inspect.iscoroutinefunction(litellm.Router.acompletion)
 
     def test_router_acompletion_signature(self) -> None:
-        """We wrap it with (self, model, messages, stream=False, **kwargs)."""
-        params = inspect.signature(litellm.Router.acompletion).parameters
-        assert {"model", "messages"} <= set(params)
+        """We wrap it with (self, model, messages, stream=False, **kwargs) and hand the
+        original `model=`, `messages=` and `stream=` as keywords. LiteLLM 1.113.4 serves the
+        method from the Rust router core as ``(self, *args, **kwargs)``; what has to hold in
+        both shapes is that the keyword call we make still binds."""
+        signature = inspect.signature(litellm.Router.acompletion)
+        signature.bind(object(), model="m", messages=[], stream=False)
 
 
 class TestProxyModelInfo:

@@ -21,7 +21,9 @@ from .test_accounts_service import FakeRouter
 
 
 @pytest.fixture
-def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, MySubsService, FakeRouter]:
+def env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[TestClient, MySubsService, FakeRouter]:
     router = FakeRouter()
     service = MySubsService(
         store=FileCredentialStore(tmp_path / "credentials.json"), router_source=lambda: router
@@ -39,7 +41,9 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, My
         )
 
     async def discover(credential: Credential, *, client: Any, probe: Any = False) -> Any:
-        return [DiscoveredModel(wire_name="m1", suggested_name="m1", family="openai", verified=True)]
+        return [
+            DiscoveredModel(wire_name="m1", suggested_name="m1", family="openai", verified=True)
+        ]
 
     monkeypatch.setattr(service_module.oauth, "complete", complete)
     monkeypatch.setattr(service_module, "discover", discover)
@@ -105,7 +109,9 @@ def test_each_account_connects_discovers_and_applies_on_its_own(env: Any) -> Non
 def test_unknown_or_hostile_slots_are_404_on_every_route(env: Any, slot: str) -> None:
     client, _, _ = env
     for route in ("connect", "paste", "refresh", "discover", "apply", "disconnect", "pair"):
-        response = client.post(f"/mysubs/{route}/{slot}", data={"pasted": "x"}, follow_redirects=False)
+        response = client.post(
+            f"/mysubs/{route}/{slot}", data={"pasted": "x"}, follow_redirects=False
+        )
         assert response.status_code in (404, 405), (route, slot, response.status_code)
 
 

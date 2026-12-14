@@ -149,7 +149,9 @@ class TestFileStoreSlots:
     def test_a_malformed_slot_key_in_the_file_is_ignored(self, tmp_path: Path) -> None:
         path = tmp_path / "credentials.json"
         path.write_text(
-            json.dumps({"openai-codex@../x": {"access_token": "evil"}, "x@y": {"access_token": "z"}})
+            json.dumps(
+                {"openai-codex@../x": {"access_token": "evil"}, "x@y": {"access_token": "z"}}
+            )
         )
         os.chmod(path, 0o600)
         store = FileCredentialStore(path)

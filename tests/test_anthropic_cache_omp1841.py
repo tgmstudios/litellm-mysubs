@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 import httpx
@@ -38,6 +40,9 @@ ROLE = "You are the reviewer subagent."
 
 FIVE_MIN: dict[str, str] = {"type": "ephemeral"}
 ONE_HOUR: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
+
+
+_CAPTURE_BASE = ""
 
 
 class _SentError(Exception):
@@ -66,7 +71,41 @@ def wire(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
 
     monkeypatch.setattr(HTTPHandler, "post", sync_post)
     monkeypatch.setattr(AsyncHTTPHandler, "post", async_post)
-    yield body
+
+    # LiteLLM 1.113.4 serves `/v1/messages` from its Rust core, whose HTTP client never
+    # touches the Python handlers patched above. The body is then captured where it is
+    # actually delivered: a loopback server the call is pointed at with `api_base`.
+    class Capture(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            payload = json.loads(raw)
+            assert isinstance(payload, dict)
+            body.clear()
+            body.update(payload)
+            answer = json.dumps(
+                {"type": "error", "error": {"type": "invalid_request_error", "message": "captured"}}
+            ).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Capture)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    global _CAPTURE_BASE
+    _CAPTURE_BASE = f"http://127.0.0.1:{server.server_port}"
+    try:
+        yield body
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        _CAPTURE_BASE = ""
 
 
 def send_chat(wire: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -84,7 +123,9 @@ async def send_native(wire: dict[str, Any], kwargs: dict[str, Any]) -> dict[str,
     built = ant.build_request(copy.deepcopy(kwargs), MODEL, "tok", native_system=True)
     built.pop(ant.TOOL_ALIAS_KEY, None)
     with pytest.raises(Exception):  # noqa: B017 - LiteLLM re-wraps `_SentError`
-        await litellm.anthropic_messages(model=f"anthropic/{MODEL}", **built)
+        await litellm.anthropic_messages(
+            model=f"anthropic/{MODEL}", api_base=_CAPTURE_BASE, **built
+        )
     assert wire, "LiteLLM never reached its HTTP client"
     return wire
 
