@@ -32,6 +32,18 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _reset_credits(snap: Any) -> dict[str, Any] | None:
+    rc = getattr(snap, "reset_credits", None)
+    if rc is None:
+        return None
+    return {
+        "available_count": rc.available_count,
+        "credits": [
+            {"kind": k, "expires_at": None if e is None else _iso(e)} for k, e in rc.credits
+        ],
+    }
+
+
 def configured_key() -> str:
     return os.environ.get(USAGE_KEY_ENV, "").strip()
 
@@ -122,6 +134,7 @@ class UsageApi:
                     "credits_balance": (snap.credits_balance or None) if known and snap else None,
                     "observed_at": _iso(snap.taken_at) if known and snap else None,
                     "stale": (snap.age_s(now=now) > STALE_AFTER_S) if known and snap else None,
+                    "reset_credits": _reset_credits(snap) if known and snap else None,
                     "usage_status": status,
                     "windows": (
                         [

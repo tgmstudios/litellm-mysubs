@@ -57,6 +57,11 @@ ALIASES: dict[str, ProviderId] = {
 def resolve_provider(name: str) -> ProviderId:
     """The internal id from what the user typed."""
     key = name.strip().lower()
+    if key in ("opencode-go", "opencode", "go"):
+        raise SystemExit(
+            "opencode-go uses an API key, not a browser sign-in: set OPENCODE_API_KEY or "
+            "paste the key on the /mysubs page"
+        )
     resolved = ALIASES.get(key)
     if resolved is None:
         known = ", ".join(sorted(set(ALIASES)))
@@ -198,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "provider", help=f"one of: {', '.join(PROVIDER_IDS)} (or claude/chatgpt/gemini)"
+        "provider", help=f"one of: {', '.join(p for p in PROVIDER_IDS if p != 'opencode-go')} (or claude/chatgpt/gemini)"
     )
     parser.add_argument("--url", help="remote proxy URL; without it, saves to the local store")
     parser.add_argument("--code", help="pairing code issued by the /mysubs page")

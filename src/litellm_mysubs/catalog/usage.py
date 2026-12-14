@@ -51,6 +51,75 @@ class Window:
 
 
 @dataclass(frozen=True, slots=True)
+class ResetCredits:
+    """Banked rate-limit resets (Codex, Claude). Read-only; no ids, nothing can redeem one.
+
+    `credits` holds one `(kind, expires_at)` per *listed* credit: `expires_at` is epoch
+    seconds or `None` for non-expiring. The list may be shorter than `available_count`.
+    """
+
+    available_count: int = 0
+    credits: tuple[tuple[str, float | None], ...] = ()
+
+    @property
+    def expires_at(self) -> tuple[float | None, ...]:
+        return tuple(e for _, e in self.credits)
+
+
+_CLAUDE_WINDOWS = {"five_hour": "5h", "seven_day": "weekly"}
+
+
+def claude_kind(raw: object) -> str:
+    """`five_hour+seven_day` -> `5h + weekly`; unknown names pass through."""
+    if not isinstance(raw, str) or not raw:
+        return "unknown"
+    return " + ".join(_CLAUDE_WINDOWS.get(p, p) for p in raw.split("+") if p) or "unknown"
+
+
+def from_claude_resets(result: object) -> ResetCredits | None:
+    """Maps `claude_resets.probe` output (`None` = unknown) to `ResetCredits`."""
+    if not isinstance(result, dict):
+        return None
+    count = result.get("available_count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return None
+    out: list[tuple[str, float | None]] = []
+    for item in result.get("credits") or []:
+        if not isinstance(item, dict):
+            continue
+        raw = item.get("expires_at")
+        epoch = None if raw is None else _epoch_value(raw)
+        if raw is not None and epoch is None:
+            continue
+        out.append((claude_kind(item.get("kind")), epoch))
+    return ResetCredits(count, tuple(out[:count]))
+
+
+def parse_reset_credits(payload: object) -> ResetCredits | None:
+    """Codex `{available_count, credits:[{status, reset_type, expires_at}]}` or `None`."""
+    if not isinstance(payload, dict):
+        return None
+    count = payload.get("available_count")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return None
+    out: list[tuple[str, float | None]] = []
+    credits = payload.get("credits")
+    for item in credits if isinstance(credits, list) else []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("status") != "available" or item.get("reset_type") != "codex_rate_limits":
+            continue
+        raw = item.get("expires_at")
+        if raw is None:
+            out.append(("codex", None))
+            continue
+        epoch = _epoch_value(raw)
+        if epoch is not None:  # an unparseable date is skipped, never read as non-expiring
+            out.append(("codex", epoch))
+    return ResetCredits(count, tuple(out[:count]))
+
+
+@dataclass(frozen=True, slots=True)
 class UsageSnapshot:
     """What is known about a subscription's usage, and when it was known.
 
@@ -63,6 +132,8 @@ class UsageSnapshot:
     plan: str = ""
     credits_balance: str = ""
     taken_at: float = 0.0
+    #: Codex only; `None` = not reported.
+    reset_credits: ResetCredits | None = None
 
     @property
     def known(self) -> bool:
@@ -87,6 +158,38 @@ def _clean(headers: Mapping[str, Any]) -> dict[str, str]:
     return out
 
 
+def _epoch_value(raw: object) -> float | None:
+    """Epoch seconds from a number (seconds or milliseconds), a numeric string or ISO-8601.
+
+    `None` for anything absent, non-positive, non-finite or unparseable — never a guess.
+    """
+    import math
+    from datetime import datetime
+
+    value: float | None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int | float):
+        value = float(raw)
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        try:
+            value = float(text)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                return None
+            value = parsed.timestamp()
+    else:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value / 1000.0 if value > 1e11 else value
+
+
 def _number(raw: str | None) -> float | None:
     if raw is None:
         return None
@@ -106,6 +209,15 @@ def _window_label(minutes: float | None, fallback: str) -> str:
     return f"{int(minutes // 1440)}d"
 
 
+def _header_reset(h: Mapping[str, str], base: str, moment: float) -> float:
+    """Absolute reset epoch: `-reset-at`, else `-reset-after-seconds` counted from now."""
+    absolute = _epoch_value(h.get(f"{base}-reset-at"))
+    if absolute is not None:
+        return absolute
+    after = _number(h.get(f"{base}-reset-after-seconds"))
+    return moment + after if after is not None and after > 0 else 0.0
+
+
 # omp: usage/openai-codex.ts :: parseCodexRateLimitHeaders
 def from_codex_headers(headers: Mapping[str, Any], *, now: float | None = None) -> UsageSnapshot:
     """ChatGPT Plus usage from the `x-codex-*` headers.
@@ -113,6 +225,7 @@ def from_codex_headers(headers: Mapping[str, Any], *, now: float | None = None) 
     The percentages already come in 0-100.
     """
     h = _clean(headers)
+    moment = time.time() if now is None else now
     windows: list[Window] = []
     for prefix, fallback in (("primary", "5h"), ("secondary", "7d")):
         used = _number(h.get(f"x-codex-{prefix}-used-percent"))
@@ -122,7 +235,7 @@ def from_codex_headers(headers: Mapping[str, Any], *, now: float | None = None) 
             Window(
                 label=_window_label(_number(h.get(f"x-codex-{prefix}-window-minutes")), fallback),
                 used_percent=used,
-                resets_at=_number(h.get(f"x-codex-{prefix}-reset-at")) or 0.0,
+                resets_at=_header_reset(h, f"x-codex-{prefix}", moment),
             )
         )
     plan = h.get("x-codex-plan-type", "")
@@ -156,7 +269,7 @@ def from_anthropic_headers(
             Window(
                 label=label,
                 used_percent=used * 100.0,
-                resets_at=_number(h.get(f"anthropic-ratelimit-unified-{key}-reset")) or 0.0,
+                resets_at=_epoch_value(h.get(f"anthropic-ratelimit-unified-{key}-reset")) or 0.0,
             )
         )
     if not windows:
@@ -439,7 +552,10 @@ def from_anthropic_usage(payload: Mapping[str, Any], *, now: float | None = None
         return UsageSnapshot()
     # Stable, predictable order in the card: 5h before 7d, variants after the base window.
     windows.sort(key=lambda w: (len(w.label), w.label))
-    return UsageSnapshot(windows=tuple(windows), taken_at=time.time() if now is None else now)
+    return UsageSnapshot(
+        windows=tuple(windows),
+        taken_at=time.time() if now is None else now,
+    )
 
 
 # omp: usage/openai-codex.ts :: parseUsagePayload, buildWindowLabel
@@ -465,19 +581,27 @@ def from_codex_usage(payload: Mapping[str, Any], *, now: float | None = None) ->
                 continue
             seconds = window.get("limit_window_seconds")
             minutes = float(seconds) / 60.0 if isinstance(seconds, int | float) else None
-            reset_at = window.get("reset_at")
+            moment = time.time() if now is None else now
+            reset = _epoch_value(window.get("reset_at"))
+            if reset is None:
+                after = window.get("reset_after_seconds")
+                if isinstance(after, int | float) and not isinstance(after, bool) and after > 0:
+                    reset = moment + float(after)
             windows.append(
                 Window(
                     label=_window_label(minutes, fallback),
                     used_percent=float(used),
-                    resets_at=float(reset_at) if isinstance(reset_at, int | float) else 0.0,
+                    resets_at=reset or 0.0,
                 )
             )
     plan = str(payload.get("plan_type") or "")
     if not windows and not plan:
         return UsageSnapshot()
     return UsageSnapshot(
-        windows=tuple(windows), plan=plan, taken_at=time.time() if now is None else now
+        windows=tuple(windows),
+        plan=plan,
+        taken_at=time.time() if now is None else now,
+        reset_credits=parse_reset_credits(payload.get("rate_limit_reset_credits")),
     )
 
 

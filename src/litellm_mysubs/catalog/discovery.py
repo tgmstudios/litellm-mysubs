@@ -302,6 +302,8 @@ async def discover(
         return await _discover_google(
             credential, client=client, catalog=catalog or ModelCatalog(), now=now, probe=probe
         )
+    if credential.provider == "opencode-go":
+        return await _discover_opencode_go(credential, client=client)
     if credential.provider == "anthropic":
         # The served set comes from probing a curated list of measured names: the public
         # list does not predict what a subscription serves (see `CURATED_ANTHROPIC`). The
@@ -317,6 +319,57 @@ async def discover(
             for model in probed
         ]
     return await _discover_codex(credential, client=client)
+
+
+# -- OpenCode Go: the public model list -----------------------------------------
+
+
+async def _discover_opencode_go(
+    credential: Credential, *, client: httpx.AsyncClient
+) -> list[DiscoveredModel]:
+    """Go's own `GET /v1/models` (OpenAI list shape: ``{"data": [{"id": ...}]}``).
+
+    No probe: a probe is a paid request. Entries are unverified-by-inference but they
+    come from the provider's catalog, so the note says so. Failure returns `[]`; there is
+    no curated fallback because Go's list "may change as we test and add new ones".
+    Embedding and decision models are listed too by Go; they are not chat models and are
+    filtered by type, with an ID fallback for older catalogs.
+    """
+    from ..opencode_go import MODELS_URL, USER_AGENT
+
+    try:
+        response = await client.get(
+            MODELS_URL,
+            headers={
+                "Authorization": f"Bearer {credential.access_token}",
+                "User-Agent": USER_AGENT,
+            },
+            timeout=20.0,
+        )
+        if response.status_code != 200:
+            return []
+        data = response.json().get("data")
+    except Exception:
+        return []
+    found: list[DiscoveredModel] = []
+    for entry in data if isinstance(data, list) else []:
+        ident = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(ident, str) or not ident:
+            continue
+        if "type" in entry:
+            if entry["type"] != "chat":
+                continue
+        elif "embedding" in ident or "decision" in ident or ident.startswith("jev-"):
+            continue
+        found.append(
+            DiscoveredModel(
+                wire_name=ident,
+                suggested_name=suggested_name(ident),
+                verified=False,
+                note="listed by OpenCode Go; not probed (a probe is a paid request)",
+            )
+        )
+    return found
 
 
 # -- OpenAI Codex: real catalog, curated list as the fallback ------------------

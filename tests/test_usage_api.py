@@ -160,6 +160,11 @@ class TestPayload:
         assert codex["usage_status"] == "ok" and codex["stale"] is False
         assert codex["observed_at"].endswith("Z")
 
+    def test_window_resets_iso(self, env: Any) -> None:
+        by = {a["slot"]: a for a in _get(env[0]).json()["accounts"]}
+        assert by["openai-codex"]["windows"][0]["resets_at"].endswith("Z")
+        assert "subscription_renews_at" not in by["openai-codex"]
+
     def test_unavailable_usage_is_null_never_zero(self, env: Any) -> None:
         by = {a["slot"]: a for a in _get(env[0]).json()["accounts"]}
         g = by["google-antigravity"]

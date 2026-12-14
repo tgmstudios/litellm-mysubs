@@ -154,7 +154,7 @@ class TestFileStoreSlots:
         os.chmod(path, 0o600)
         store = FileCredentialStore(path)
         assert store.get("openai-codex@../x") is None
-        assert store.slots() == ("anthropic", "openai-codex", "google-antigravity")
+        assert store.slots() == ("anthropic", "openai-codex", "google-antigravity", "opencode-go")
 
     def test_update_if_matches_and_delete_if_matches_are_per_slot(self, tmp_path: Path) -> None:
         store = FileCredentialStore(tmp_path / "credentials.json")

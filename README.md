@@ -296,6 +296,7 @@ document the conflict and fix it upstream.
 | Claude Max | `mysubs/claudecode/` | Messages | 5h / 7d, from response headers + `/api/oauth/usage` |
 | ChatGPT Plus (Codex) | `mysubs/codex/` | Responses API | 5h / 7d, from response headers + `wham/usage` |
 | Google Antigravity | `mysubs/antigravity/` | Cloud Code | `:retrieveUserQuotaSummary`, falling back to the catalog |
+| OpenCode Go | `mysubs/opencode-go/` | OpenAI chat completions at `https://opencode.ai/inference/go/v1` | `GET /v1/usage` (5h / weekly / monthly) |
 
 On the wire that means `api.anthropic.com/v1/messages`,
 `chatgpt.com/backend-api/codex/responses`, and `:streamGenerateContent` on
@@ -467,3 +468,14 @@ request, and the only way to know why the quota ran out.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## OpenCode Go
+
+API-key provider (id `opencode-go`), not OAuth. Set `OPENCODE_API_KEY` (or store a credential
+for `opencode-go`; no refresh, no expiry). Models come from `GET /v1/models` (not probed: a
+probe is a paid request) and are served as `mysubs/opencode-go/<id>` through LiteLLM's OpenAI
+client with the deployment's `api_base`. Every request carries a mysubs `User-Agent` and a stable
+`x-opencode-session` (the client's own session key if it sent one, else derived from the
+conversation), as Go's docs ask. Usage: `catalog/opencode_go_usage.py` (`parse`, `probe`) reads
+the official `/v1/usage` meters — `rolling` (5h), `weekly` (resets Monday 00:00 UTC), `monthly`
+(billing cycle) — with each `resetsAt`.

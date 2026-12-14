@@ -139,6 +139,7 @@ _PROVIDER_IDS: Final[dict[str, ProviderId]] = {
     "codex": "openai-codex",
     "antigravity": "google-antigravity",
     "anthropic": "anthropic",
+    "opencode-go": "opencode-go",
 }
 
 

@@ -24,6 +24,7 @@ claim.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping
 from typing import Any, Final
 
@@ -31,7 +32,14 @@ import httpx
 
 from ..credentials.store import Credential
 from ..wire.anthropic import USER_AGENT
-from .usage import UsageSnapshot, from_anthropic_usage, from_codex_usage
+from .usage import (
+    UsageSnapshot,
+    from_anthropic_usage,
+    from_codex_usage,
+    from_claude_resets,
+    parse_reset_credits,
+)
+from .claude_resets import probe as claude_resets_probe
 
 # omp: usage/claude.ts :: fetchClaudeUsage
 # omp: usage/claude-api.ts :: claudeOAuthBaseUrl, DEFAULT_CLAUDE_API_BASE_URL
@@ -54,6 +62,10 @@ CODEX_USAGE_URL: Final = "https://chatgpt.com/backend-api/wham/usage"
 #: was never measured, and it is wrong.
 _ANTHROPIC_BETA: Final = "oauth-2025-04-20"
 
+#: Read-only banked resets; same auth as `wham/usage`.
+CODEX_RESET_CREDITS_URL: Final = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+_RESET_CREDITS_TIMEOUT_S: Final = 5.0
+
 #: Per-probe ceiling. High enough for a slow upstream, short enough not to hold the page
 #: load hostage to a provider that does not answer.
 _TIMEOUT_S: Final = 15.0
@@ -71,6 +83,10 @@ async def probe(credential: Credential, *, client: httpx.AsyncClient) -> UsageSn
     `ui/service.py :: fetch_usage`.
     """
     parse: Callable[[Mapping[str, Any]], UsageSnapshot]
+    if credential.provider == "opencode-go":
+        from .opencode_go_usage import probe as opencode_probe
+
+        return await opencode_probe(credential, client=client)
     if credential.provider == "anthropic":
         url = ANTHROPIC_USAGE_URL
         headers = {
@@ -99,4 +115,21 @@ async def probe(credential: Credential, *, client: httpx.AsyncClient) -> UsageSn
         return UsageSnapshot()
     if not isinstance(payload, dict):
         return UsageSnapshot()
-    return parse(payload)
+    snapshot = parse(payload)
+    if credential.provider == "anthropic" and snapshot.known:
+        # Same headers as the usage request above; `None` (any failure) keeps the windows.
+        banked = from_claude_resets(await claude_resets_probe(client, headers))
+        if banked is not None:
+            snapshot = dataclasses.replace(snapshot, reset_credits=banked)
+    if credential.provider == "openai-codex":
+        try:
+            r = await client.get(
+                CODEX_RESET_CREDITS_URL, headers=headers, timeout=_RESET_CREDITS_TIMEOUT_S
+            )
+            detail = parse_reset_credits(r.json()) if r.status_code == 200 else None
+        except Exception:
+            detail = None
+        # Any failure keeps the windows; the usage payload's own count is the fallback.
+        if detail is not None:
+            snapshot = dataclasses.replace(snapshot, reset_credits=detail)
+    return snapshot

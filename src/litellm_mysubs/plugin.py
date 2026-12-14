@@ -49,6 +49,7 @@ from .observability import (
 from .turns import (
     StreamError,
 )
+from . import opencode_go
 from .wire import anthropic
 
 if TYPE_CHECKING:
@@ -413,6 +414,10 @@ async def _delegate_kwargs(
     model's, read off the deployment where there is one (`output_ceiling_of_deployment`).
     """
     model = str(kwargs.get("model") or "")
+    if provider == "opencode-go":
+        return opencode_go.delegate_kwargs(
+            kwargs, await _access_token("opencode-go", account)
+        )
     if provider is not None and provider != "anthropic":
         return kwargs
     return anthropic.build_request(
@@ -524,7 +529,10 @@ def _credential_onto_deployments(
         if not isinstance(info, dict) or not isinstance(params, dict):
             continue
         if _is_marked(deployment):
-            if info.get(_PROVIDER_KEY) != _PROVIDER_IDS["anthropic"]:
+            if info.get(_PROVIDER_KEY) not in (
+                _PROVIDER_IDS["anthropic"],
+                _PROVIDER_IDS["opencode-go"],
+            ):
                 continue
         elif declared is not None or _carries_own_credentials(deployment):
             continue
@@ -590,6 +598,15 @@ def bind_responses_route(router: Any) -> bool:
         )
         if served is not None:
             return served
+        if declared == "opencode-go":
+            # An API-key provider: the key still has to reach the deployment, and Go
+            # wants its session header on every route.
+            delegated = opencode_go.delegate_kwargs(
+                kwargs,
+                await _access_token("opencode-go", account_of_deployment(router, model)),
+            )
+            _credential_onto_deployments(router, model, delegated, declared)
+            return await original(**delegated)
         return await original(**kwargs)
 
     _state.rebound_routers[key] = (router, original)

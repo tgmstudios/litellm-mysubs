@@ -95,7 +95,7 @@ def test_each_account_connects_discovers_and_applies_on_its_own(env: Any) -> Non
     ]
     state = client.get("/mysubs/api/state").json()
     assert {p["account"] for p in state["providers"]} >= {"default"}
-    assert len(state["providers"]) == 5
+    assert len(state["providers"]) == 6
 
 
 @pytest.mark.parametrize(

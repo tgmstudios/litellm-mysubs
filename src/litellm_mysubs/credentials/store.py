@@ -19,12 +19,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from typing import Final, Literal
 
-ProviderId = Literal["anthropic", "openai-codex", "google-antigravity"]
+ProviderId = Literal["anthropic", "openai-codex", "google-antigravity", "opencode-go"]
 
 PROVIDER_IDS: Final[tuple[ProviderId, ...]] = (
     "anthropic",
     "openai-codex",
     "google-antigravity",
+    "opencode-go",
 )
 
 # omp: auth/refresh.ts :: OAUTH_REFRESH_SKEW_MS

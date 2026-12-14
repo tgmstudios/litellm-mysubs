@@ -93,7 +93,7 @@ class TestAccountsAndCards:
         assert slots[:3] == ["anthropic", "openai-codex", f"openai-codex@{a.id}"]
         for account in (a, b, c, d):
             assert account.slot in slots
-        assert len({card.slot for card in svc.cards()}) == len(svc.cards()) == 7
+        assert len({card.slot for card in svc.cards()}) == len(svc.cards()) == 8
         assert all(not card.connected for card in svc.cards())
         labels = {card.account_label for card in svc.cards() if card.account != "default"}
         assert labels == {"Personal", "Team", "Main", "Spare"}

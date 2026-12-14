@@ -33,6 +33,9 @@ ENV_NAMES: Final[dict[ProviderId, tuple[str, str, str]]] = {
         "GOOGLE_ANTIGRAVITY_REFRESH_TOKEN",
         "GOOGLE_ANTIGRAVITY_PROJECT_ID",
     ),
+    # An API key, not OAuth: no refresh token, no expiry. `OPENCODE_API_KEY` is the name
+    # OpenCode's own docs use for the Go key.
+    "opencode-go": ("OPENCODE_API_KEY", "", ""),
 }
 
 
@@ -50,7 +53,7 @@ class EnvCredentialStore(CredentialStore):
         return Credential(
             provider=provider,
             access_token=access,
-            refresh_token=self._environ.get(refresh_name, ""),
+            refresh_token=self._environ.get(refresh_name, "") if refresh_name else "",
             project_id=self._environ.get(project_name, "") if project_name else "",
         )
 

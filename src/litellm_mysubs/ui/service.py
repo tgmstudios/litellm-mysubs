@@ -51,6 +51,7 @@ PROVIDER_LABELS: dict[ProviderId, str] = {
     "anthropic": "Anthropic Claude Code Subscription",
     "openai-codex": "OpenAI Codex Subscription",
     "google-antigravity": "Google Antigravity Subscription",
+    "opencode-go": "OpenCode Go Subscription",
 }
 
 
@@ -250,6 +251,7 @@ class MySubsService:
         for provider, account in self._slots():
             slot = provider if account == DEFAULT_ACCOUNT else f"{provider}@{account}"
             credential = self._safe_get(slot)
+            usage = self.usage.get(slot) or UsageSnapshot()
             cards.append(
                 ProviderCard(
                     provider=provider,
@@ -263,7 +265,7 @@ class MySubsService:
                     stale=credential is not None and credential.is_expired(now=moment),
                     project_id="" if credential is None else credential.project_id,
                     applied=applied.get(slot, 0),
-                    usage=self.usage.get(slot) or UsageSnapshot(),
+                    usage=usage,
                     auto_renews=(owns and credential is not None and credential.expires_at > 0),
                     account=account,
                     account_label=labels.get((provider, account), ""),
@@ -331,10 +333,27 @@ class MySubsService:
 
     # -- connection ------------------------------------------------------------
 
+    def save_key(self, provider: str, key: str) -> Credential:
+        """Stores an API key as the credential of an API-key provider (no OAuth)."""
+        slot = self.resolve(provider)
+        base = split_slot(slot)[0]
+        if base != "opencode-go":
+            raise ValueError(f"{base} connects through OAuth, not an API key")
+        key = key.strip()
+        if not key or any(c.isspace() or ord(c) < 33 for c in key):
+            raise ValueError("invalid API key")
+        credential = Credential(provider=base, access_token=key)
+        self.store.set(slot, credential)
+        self.discovered.pop(slot, None)
+        return credential
+
     def begin(self, provider: str) -> oauth.AuthRequest:
         """Step 4: returns the URL to send the user to. ``provider`` is a slot key; the
         PKCE verifier and state stay tied to that slot."""
-        request = oauth.begin(split_slot(self.resolve(provider))[0])
+        base = split_slot(self.resolve(provider))[0]
+        if base == "opencode-go":
+            raise ValueError("opencode-go uses an API key, not OAuth")
+        request = oauth.begin(base)
         self.pending[provider] = PendingAuth(request=request, started_at=time.time())
         return request
 

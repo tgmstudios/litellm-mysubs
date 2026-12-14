@@ -24,6 +24,8 @@ WIRE_PREFIX: Final[dict[ProviderId, str]] = {
     "anthropic": "anthropic",
     "openai-codex": "openai",
     "google-antigravity": "openai",
+    # Go speaks OpenAI chat completions at `opencode_go.BASE_URL`.
+    "opencode-go": "openai",
 }
 
 #: Wire prefix by model family. Wins over `WIRE_PREFIX` whenever a family is known.
@@ -92,6 +94,7 @@ PUBLIC_PREFIX: Final[dict[ProviderId, str]] = {
     "anthropic": "mysubs/claudecode/",
     "openai-codex": "mysubs/codex/",
     "google-antigravity": "mysubs/antigravity/",
+    "opencode-go": "mysubs/opencode-go/",
 }
 
 
@@ -166,12 +169,19 @@ def to_deployment(
         info["mysubs_account_id"] = account
     if model.max_output_tokens is not None:
         info["max_output_tokens"] = model.max_output_tokens
+    params: dict[str, Any] = {
+        "model": f"{family}/{model.wire_name}",
+        "custom_llm_provider": family,
+    }
+    if provider == "opencode-go":
+        # A static endpoint, so it lives on the deployment: unlike the key it never
+        # rotates, and `api_base` in request kwargs would make the Router clone the entry.
+        from ..opencode_go import BASE_URL
+
+        params["api_base"] = BASE_URL
     return {
         "model_name": public_name(model, provider, account),
-        "litellm_params": {
-            "model": f"{family}/{model.wire_name}",
-            "custom_llm_provider": family,
-        },
+        "litellm_params": params,
         "model_info": info,
     }
 

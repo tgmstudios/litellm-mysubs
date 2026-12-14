@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- OpenCode Go provider (`opencode-go`): API key, model routing with `x-opencode-session`, official usage endpoint parser.
+
 ### Fixed (tgm fork)
 
 - **Stale Codex `client_version` hid new SKUs.** `CLIENT_VERSION` 0.159.0 -> 0.177.4: the

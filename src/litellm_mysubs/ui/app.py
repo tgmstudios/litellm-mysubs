@@ -11,6 +11,7 @@ import contextlib
 import html
 import json
 import os
+import time
 import urllib.parse
 from typing import Any
 
@@ -60,6 +61,7 @@ MOUNT_PATH = mount_path()
 #: Form fields as singletons: `Form(...)` as a default is evaluated at import time and
 #: ruff refuses it in signatures (B008).
 _PASTED: Any = Form(...)
+_KEY: Any = Form(...)
 _CHOSEN: Any = Form(default=[])
 _CONFIRM: Any = Form(default="")
 _LABEL: Any = Form(default="")
@@ -196,6 +198,17 @@ def build_app(service: MySubsService, *, guard: Any | None = _UNSET) -> FastAPI:
             await service.complete(target, pasted.strip())
         except Exception as error:
             return _back(f"{target}: {error}", provider=target)
+        return _to_card(target)
+
+    @guarded.post("/key/{provider}")
+    async def save_key(provider: str, key: str = _KEY) -> RedirectResponse:
+        """Saves an API-key credential (OpenCode Go, any account). The key is read from the
+        POST body only and never echoed into a redirect, log or error message."""
+        target = _slot(provider)
+        try:
+            service.save_key(target, key)
+        except Exception as error:
+            return _back(f"{target}: {type(error).__name__}", provider=target)
         return _to_card(target)
 
     @guarded.post("/refresh/{provider}")
@@ -433,7 +446,7 @@ def _shell(body: str) -> str:
     """
     from ..credentials import oauth
 
-    endpoints = {p: oauth.callback_origin(p) for p in PROVIDER_IDS}
+    endpoints = {p: oauth.callback_origin(p) for p in PROVIDER_IDS if p != "opencode-go"}
     return _SHELL.format(body=body, endpoints=json.dumps(endpoints))
 
 
@@ -518,6 +531,53 @@ def _pairing_panel(provider: ProviderId, code: str, base_url: str) -> str:
     )
 
 
+def _epoch(value: Any) -> float | None:
+    """A positive finite epoch in seconds, or None (missing, bool, junk, <=0)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")) or value <= 0:
+        return None
+    return float(value)
+
+
+def _time_tag(epoch: float, kind: str) -> str:
+    """UTC text for no-JS; the script rewrites it to local time plus a countdown."""
+    import datetime as _dt
+
+    try:
+        text = _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (OverflowError, OSError, ValueError):
+        return ""
+    return (
+        f'<time class="when" data-epoch="{int(epoch)}" data-kind="{kind}" '
+        f'datetime="{int(epoch)}">{html.escape(text)}</time>'
+    )
+
+
+def _reset_html(resets_at: Any, remaining: float | None) -> str:
+    epoch = _epoch(resets_at)
+    if epoch is None:
+        return "reset time unknown"
+    tag = _time_tag(epoch, "reset")
+    if epoch <= time.time():
+        return f"reset {tag}"
+    return f"resets in {_duration(remaining or 0)} · {tag}"
+
+
+def _banked(rc: Any) -> str:
+    """Banked Codex resets: the count, then each listed expiry (or `no expiry`)."""
+    if rc is None:
+        return ""
+    text = f"{rc.available_count} banked reset{'' if rc.available_count == 1 else 's'}"
+    parts = [
+        f"{html.escape(k)} " + ("no expiry" if e is None else f"expires {_time_tag(e, 'bank')}")
+        for k, e in rc.credits
+    ]
+    if parts:
+        text += " (" + ", ".join(parts) + ")"
+    return text
+
+
 def _usage(card: ProviderCard) -> str:
     """The usage bars, or an honest sentence about why there are none.
 
@@ -547,7 +607,7 @@ def _usage(card: ProviderCard) -> str:
                 label=html.escape(window.label),
                 pct=f"{pct:.0f}",
                 tone=tone,
-                resets=html.escape(f"resets in {_duration(resets)}") if resets else "",
+                resets=_reset_html(window.resets_at, resets),
             )
         )
     meta = []
@@ -555,9 +615,12 @@ def _usage(card: ProviderCard) -> str:
         meta.append(f"plan {html.escape(card.usage.plan)}")
     if card.usage.credits_balance:
         meta.append(f"{html.escape(card.usage.credits_balance)} credits")
+    banked = _banked(card.usage.reset_credits)
+    if banked:
+        meta.append(banked)
     age = card.usage.age_s()
     meta.append("now" if age < 60 else f"{int(age // 60)} min ago")
-    return _USAGE.format(bars="".join(bars), meta=html.escape(" · ".join(meta)))
+    return _USAGE.format(bars="".join(bars), meta=" · ".join(meta))
 
 
 def _card(card: ProviderCard, service: MySubsService) -> str:
@@ -566,8 +629,11 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
             label=_title(card),
             badge='<span class="chip off">not connected</span>',
             usage="",
-            body=_CONNECT.format(provider=card.slot, base=MOUNT_PATH) + _remove(card),
-            logo=PROVIDER_LOGO[card.provider],
+            body=(_CONNECT_KEY if card.provider == "opencode-go" else _CONNECT).format(
+                provider=card.slot, base=MOUNT_PATH
+            )
+            + _remove(card),
+            logo=PROVIDER_LOGO.get(card.provider, ""),
             provider=card.slot,
         )
 
@@ -641,7 +707,7 @@ def _card(card: ProviderCard, service: MySubsService) -> str:
         badge=badge,
         usage=_usage(card),
         body=body,
-        logo=PROVIDER_LOGO[card.provider],
+        logo=PROVIDER_LOGO.get(card.provider, ""),
         provider=card.slot,
     )
 
@@ -770,6 +836,23 @@ _CONNECT = """
 </details>
 """
 
+#: OpenCode Go has no OAuth: the credential is the API key from opencode.ai.
+_CONNECT_KEY = """
+<p class="muted">OpenCode Go uses an API key, not a browser sign-in.</p>
+<ol class="steps">
+  <li><span class="muted">Create or copy your key at
+    <a href="https://opencode.ai/auth" target="_blank" rel="noopener">opencode.ai/auth</a>
+    (subscribe to the Go plan first).</span></li>
+  <li>
+    <form method="post" action="{base}/key/{provider}" class="paste">
+      <input name="key" type="password" placeholder="OpenCode Go API key"
+        autocomplete="off" spellcheck="false">
+      <button class="primary">Save key</button>
+    </form>
+  </li>
+</ol>
+"""
+
 _PAIRING = """<section class="card pair">
   <header><h2>Token interceptor</h2>
     <span class="chip unk">valid for 10 minutes</span></header>
@@ -840,6 +923,7 @@ PROVIDER_LOGO: dict[ProviderId, str] = {
     "anthropic": "/ui/assets/logos/anthropic.svg",
     "openai-codex": "/ui/assets/logos/openai_small.svg",
     "google-antigravity": "/ui/assets/logos/google.svg",
+    "opencode-go": "",
 }
 
 _CARD = """<section class="card" id="{provider}">
@@ -944,6 +1028,12 @@ _SHELL = """<!doctype html>
  .fill.cool{{background:var(--cool)}} .fill.warm{{background:var(--warm)}}
  .fill.hot{{background:var(--hot)}}
  .resets{{font-size:.7rem;color:var(--muted);margin-top:.25rem}}
+ .when{{font-variant-numeric:tabular-nums;color:var(--foreground);opacity:.85}}
+ .when.warn{{color:var(--warn-fg);font-weight:600;opacity:1}}
+ .logo:not([src]),.logo[src=""]{{display:none}}
+ a{{color:var(--primary)}}
+ .bar{{transition:opacity .2s}} .fill{{transition:width .4s ease}}
+ @media (max-width:520px){{body{{padding:1rem .75rem}} .card{{padding:1rem}}}}
  .stamp{{font-size:.72rem;color:var(--muted);margin:0 0 1rem}}
  .nodata{{font-size:.78rem;color:var(--muted);margin:0 0 1rem;font-style:italic}}
  form{{display:inline-block;margin:0 .5rem .5rem 0}}
@@ -1049,6 +1139,29 @@ _SHELL = """<!doctype html>
 <div id="error"></div>
 {body}
 </div>
+<script>
+ // Local time and live countdown for every <time data-epoch>; the server text is UTC.
+ (function () {{
+   var fmt = new Intl.DateTimeFormat(undefined, {{dateStyle: "medium", timeStyle: "short"}});
+   function left(s) {{
+     if (s <= 0) return "now";
+     if (s < 3600) return Math.floor(s / 60) + " min";
+     if (s < 86400) return Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min";
+     return Math.floor(s / 86400) + " d " + Math.floor(s % 86400 / 3600) + " h";
+   }}
+   function tick() {{
+     var now = Date.now() / 1000;
+     document.querySelectorAll("time[data-epoch]").forEach(function (el) {{
+       var e = +el.dataset.epoch, d = e - now;
+       el.textContent = fmt.format(new Date(e * 1000)) + " (" +
+         (d <= 0 ? left(-d) + " ago" : "in " + left(d)) + ")";
+       el.classList.toggle("warn", el.dataset.kind === "bank" && d < 72 * 3600);
+       el.title = new Date(e * 1000).toISOString();
+     }});
+   }}
+   tick(); setInterval(tick, 30000);
+ }})();
+</script>
 <dialog id="done">
   <h3>Models applied</h3>
   <div id="done-body"></div>
